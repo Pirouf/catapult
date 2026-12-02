@@ -6,7 +6,7 @@
 #include <linux/perf_event.h>
 #include <stdlib.h>
 #include <errno.h>
-
+#include <sys/ioctl.h>
 #include <stdio.h>
 
 #include <sys/stat.h>
