@@ -191,6 +191,13 @@ found in the LICENSE file.
     opacity: 0;
     display: none;
   }
+
+  .option-disabled
+  {
+    opacity: 0.4;
+    color: #888;
+    pointer-events: none;
+  }
   
   .default-enabled-function-categories,
   .default-enabled-perf-categories {
@@ -902,7 +909,7 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
         'record-tgid!1',
         'trace_clock!global',
         'current_tracer!nop',
-        'bpf_tracer!ipu6-isys',
+        'bpf_tracer!ipu7-isys',
         'buffer_size_kb!100000',
       ],
       functionFilter: [
@@ -925,6 +932,8 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
         'trace_clock!global',
         'current_tracer!nop',
         'buffer_size_kb!100000',
+        'pti_tracer!onetrace',
+        'pti_mode!api+device',
       ],
       functionFilter: [
       ]},
@@ -1595,8 +1604,13 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
                   optionEl.checked = values_[presetIndex] > 0 ? true : false; 
                 else if (optionEl.type === 'text')
                   optionEl.value = values_[presetIndex];
-                else if (optionEl.type === 'select-one')
-                  optionEl.selectedValue = values_[presetIndex];
+                else if (optionEl.type === 'select-one') {
+                  // keep the current selection if the preset value is not available
+                  try {
+                    optionEl.selectedValue = values_[presetIndex];
+                  } catch (err) {
+                  }
+                }
               }
             }
       }
@@ -1903,8 +1917,10 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
             optionsByShortName = optionsByName;
           }
           const optionsBySelect = option[3].split(':');
-          const optionClass = parseInt(option[4]) == -1 ? 'option-undefined'  : 'option';
-          const optionsByDefault = option[4];
+          // value -1: option exists but its provider is not installed, show it greyed out
+          const optionIsDisabled = parseInt(option[4]) == -1;
+          const optionClass = optionIsDisabled ? 'option option-disabled'  : 'option';
+          const optionsByDefault = optionIsDisabled ? optionsBySelect[0] : option[4];
           const items = [];
           const targetElProperty = optionsByShortName.replace('-','_');
           const settingsKey = parentTargetElProperty + '.' + targetElProperty;
@@ -1929,6 +1945,7 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
               optionsByDefault, items);
             optionSltEl.id = optionsByName;
             optionSltEl.name = optionsByShortName;
+            optionSltEl.disabled = optionIsDisabled;
             const divEl = tr.ui.b.createDiv({className: optionClass});
             Polymer.dom(divEl).appendChild(labelEl);
             Polymer.dom(divEl).appendChild(optionSltEl);

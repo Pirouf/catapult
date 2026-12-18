@@ -28,6 +28,55 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
         V4l2Parser.prototype.v4l2QueueEvent.bind(this));
     importer.registerEventHandler('v4l2_dqbuf',
         V4l2Parser.prototype.v4l2DequeueEvent.bind(this));
+    // PSYS output buffers, traced by the bpf tracer like the ISYS VB2 ones
+    for (const gen of ['ipu6', 'ipu7']) {
+      importer.registerEventHandler('bpf_trace_printk:' + gen + '_psys_qbuf',
+          V4l2Parser.prototype.v4l2QueueEvent.bind(this));
+      importer.registerEventHandler('bpf_trace_printk:' + gen + '_psys_dqbuf',
+          V4l2Parser.prototype.v4l2DequeueEvent.bind(this));
+    }
+  }
+
+  // The bpf tracer reports the PSYS buffers as <ipuN>_psys_qbuf/dqbuf records
+  const psysDevices = {
+    ipu6: {prefix: '/dev/ipu6-psys', color: 'rail_response'},
+    ipu7: {prefix: '/dev/ipu7-psys', color: 'rail_response'},
+  };
+
+  function device(eventName) {
+    const m = /(ipu\d)_psys_/.exec(eventName);
+    return m && psysDevices[m[1]] ||
+        {prefix: '/dev/video', color: 'grey'};
+  }
+
+  // Friendly names of the PSYS terminals for the AR0234.IPU75XA.xml graph
+  // (node0 = lbff_Bayer, node1 = bbps_WithTnr). The terminal ids come from the
+  // firmware process group; the entries marked "inferred" were deduced from
+  // the buffer sizes and the fds shared between terminals. Unknown terminals
+  // keep their PSYS_NODE<n>_TERM<t> name.
+  const psysTerminalNames = {
+    ipu7: {
+      PSYS_NODE0_TERM5: 'LBFF_RAW_IN (isys output)',
+      PSYS_NODE0_TERM18: 'LBFF_TNR_SCALE_OUT (to bbps)',
+      PSYS_NODE0_TERM19: 'LBFF_IMAGE_OUT (to bbps)',
+      PSYS_NODE1_TERM7: 'BBPS_TNR_SCALE_IN (from lbff)',
+      PSYS_NODE1_TERM9: 'BBPS_IMAGE_IN (from lbff)',
+      PSYS_NODE1_TERM14: 'BBPS_IMAGE_MP_OUT (image_mp)',
+      PSYS_NODE1_TERM10: 'BBPS_TNR_YUV_HIST_A (inferred)',
+      PSYS_NODE1_TERM12: 'BBPS_TNR_YUV_HIST_B (inferred)',
+      PSYS_NODE1_TERM5: 'BBPS_TNR_HIST_A (inferred)',
+      PSYS_NODE1_TERM13: 'BBPS_TNR_HIST_B (inferred)',
+      PSYS_NODE1_TERM6: 'BBPS_TNR_SCALE_HIST_A (inferred)',
+      PSYS_NODE1_TERM8: 'BBPS_TNR_SCALE_HIST_B (inferred)',
+      PSYS_NODE1_TERM11: 'BBPS_TNR_SCALE_HIST_C (inferred)',
+    },
+  };
+
+  function terminalName(eventName, type) {
+    const m = /(ipu\d)_psys_/.exec(eventName);
+    const names = m && psysTerminalNames[m[1]];
+    const base = type.replace(/_(INPUT|OUTPUT)$/, '');
+    return names && names[base] || type;
   }
 
   // Matches the v4l2_qbuf and v4l2_dqbuf records
@@ -52,7 +101,7 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
 
       const minor = parseInt(event[1]);
       const index = parseInt(event[2]);
-      const type = event[3];
+      const type = terminalName(eventName, event[3]);
       const bytesused = event[4];
       const flags = event[5];
       const field = event[6];
@@ -61,13 +110,13 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
       const seq = parseInt(event[9]);
 	    
       const pthread = this.importer.getOrCreatePseudoDeviceThread(
-	  '/dev/video' + minor + ':' + index, '/dev v4l2 devices');
+	  device(eventName).prefix + minor + ':' + index, '/dev v4l2 devices');
       //const thread = this.importer.threadsByLinuxPid[pid];
 
       const thread = pthread.thread;
       const process = thread.parent;
       const scopeId = { 'scope' : type, 'id': minor+'.'+index, 'key' : minor, 'index' : index};
-      const objInstName = '/dev/video' + minor;
+      const objInstName = device(eventName).prefix + minor;
 
       let lastInstance = undefined;
       const instances = process.objects.getAllInstancesNamed(objInstName);
@@ -91,7 +140,7 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
 
       const minor = parseInt(event[1]);
       const index = parseInt(event[2]);
-      const type = event[3];
+      const type = terminalName(eventName, event[3]);
       const bytesused = event[4];
       const flags = event[5];
       const field = event[6];
@@ -100,22 +149,27 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
       const seq = parseInt(event[9]);
 	    
       const pthread = this.importer.getOrCreatePseudoDeviceThread(
-	  '/dev/video' + minor + ':' + index, '/dev v4l2 devices');
+	  device(eventName).prefix + minor + ':' + index, '/dev v4l2 devices');
 
-      if (!pthread.openSliceTS) return true;
-	
-      let queue_ts = pthread.openSliceTS;
+      // The PSYS dqbuf record carries the time since the frame was queued
+      // (us) in its timestamp field
+      const psysQueueAge = /_psys_dqbuf$/.test(eventName) ? parseInt(data_ts) : 0;
+      if (!pthread.openSliceTS && !psysQueueAge) return true;
+
+      let queue_ts = psysQueueAge ? ts - psysQueueAge / 1000 :
+          pthread.openSliceTS;
       let dequeue_ts = ts;	
 
       const thread = pthread.thread;
       const process = thread.parent;
       const scopeId = { 'scope' : type, 'id': minor+'.'+index, 'key' : minor, 'index' : index};
-      const objInstName = '/dev/video' + minor;
+      const objInstName = device(eventName).prefix + minor;
 	
       const snapshot = process.objects.addSnapshot(
           scopeId, 'v4l2', objInstName, dequeue_ts, { 'index': index, 'type': type, 'flags': flags, 'field': field, 'seq_num' : seq, 'bytesused' : bytesused}, objInstName);
       snapshot.info = new tr.model.EventInfo('v4l2 type '+ type, '');
-      snapshot.objectInstance.colorId = tr.b.ColorScheme.getColorIdForReservedName('grey');
+      snapshot.objectInstance.colorId = tr.b.ColorScheme.getColorIdForReservedName(
+          device(eventName).color);
       snapshot.objectInstance.creationTsWasExplicit = true;
       snapshot.objectInstance.creationTs = queue_ts;
       snapshot.objectInstance.deletionTs = dequeue_ts;
