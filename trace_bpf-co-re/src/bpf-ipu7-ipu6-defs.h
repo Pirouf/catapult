@@ -969,6 +969,8 @@ struct ipu7_isys_video___local {
 struct ipu7_isys_csi2_pdata___local;
 
 struct ipu7_isys_csi2___local {
+	unsigned int port;
+	unsigned int phy_mode;
 	struct ipu7_isys_subdev___local asd;
 	struct ipu7_isys_csi2_pdata___local *pdata;
 	struct ipu7_isys___local *isys;

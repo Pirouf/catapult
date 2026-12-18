@@ -56,6 +56,53 @@ static const char* get_ppg_index_by_state(enum ipu_psys_ppg_state _state)
         return ipu_psys_ppg_state_str[ret];
 }
 /*
+ * The output buffers of a kcmd are the PSYS counterpart of the ISYS VB2
+ * capture buffers: queued when the kcmd starts, dequeued when it completes.
+ * They are reported like v4l2_qbuf/v4l2_dqbuf, as /dev/ipu6-psys0 buffers
+ * indexed by their dma-buf fd, with the terminal number in the type.
+ */
+#define IPU6_PSYS_MAX_TERMS		32
+/* sizeof(struct ipu_psys_buffer): packed uapi struct, with reserved[2] */
+#define IPU6_PSYS_BUFFER_SIZE		36
+
+static __always_inline void ipu6_psys_output_bufs(bool queue,
+	struct ipu_psys_kcmd___local *kcmd)
+{
+	struct ipu_psys_buffer___local *bufs;
+	u64 issue_id = 0;
+	size_t nbuffers = 0;
+	int i;
+
+	BPF_CORE_READ_INTO(&bufs, kcmd, buffers);
+	BPF_CORE_READ_INTO(&nbuffers, kcmd, nbuffers);
+	BPF_CORE_READ_INTO(&issue_id, kcmd, issue_id);
+	if (!bufs)
+		return;
+
+	for (i = 0; i < IPU6_PSYS_MAX_TERMS; i++) {
+		struct ipu_psys_buffer___local *buf;
+		int fd = 0;
+		u32 flags = 0, bytes_used = 0;
+
+		if (i >= nbuffers)
+			break;
+		buf = (void *)bufs + i * IPU6_PSYS_BUFFER_SIZE;
+		BPF_CORE_READ_INTO(&flags, buf, flags);
+		if (!(flags & IPU_BUFFER_FLAG_OUTPUT))
+			continue;
+		BPF_CORE_READ_INTO(&fd, buf, base.fd);
+		BPF_CORE_READ_INTO(&bytes_used, buf, bytes_used);
+
+		if (queue)
+			bpf_vprintk("ipu6_psys_qbuf: minor = 0, index = %d, type = PSYS_TERM%d_OUTPUT, bytesused = %u, flags = MAPPED|QUEUED, field = NONE, timestamp = 0, timecode = { type = 0x0 }, sequence = %u",
+				    fd, i, bytes_used, (u32)issue_id);
+		else
+			bpf_vprintk("ipu6_psys_dqbuf: minor = 0, index = %d, type = PSYS_TERM%d_OUTPUT, bytesused = %u, flags = MAPPED, field = NONE, timestamp = 0, timecode = { type = 0x0 }, sequence = %u",
+				    fd, i, bytes_used, (u32)issue_id);
+	}
+}
+
+/*
 */
 SEC("kprobe/ipu_psys_kcmd_new")
 int BPF_KPROBE(ipu_psys_kcmd_new_entry,struct ipu_psys_command___local *cmd, struct ipu_psys_fh___local *fh){
@@ -126,6 +173,8 @@ int BPF_KPROBE(ipu_psys_kcmd_start_entry,struct ipu_psys___local *psys, struct i
 		     ipu_psys_cmd_state_types[old_kcmd_state],
 		      ppg_id, pg_size);
 	}
+	ipu6_psys_output_bufs(true, kcmd);
+
 	u32 cpu = bpf_get_smp_processor_id();
 	struct bpf_perf_event_value value_buf;
 	int ret;
@@ -189,7 +238,9 @@ int BPF_KPROBE(ipu_psys_kcmd_complete_entry,struct ipu_psys_ppg___local *kppg,
 		   ppg_state_str,
 		   error);
 	}
-	
+
+	ipu6_psys_output_bufs(false, kcmd);
+
 	/*
 	// get PID of exiting thread/process
 	u32 pid = bpf_get_current_pid_tgid()  >> 32;

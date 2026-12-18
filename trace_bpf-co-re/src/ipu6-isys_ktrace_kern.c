@@ -408,40 +408,48 @@ int BPF_KRETPROBE(ipu_fw_isys_get_resp_exit, struct ipu6_fw_isys_resp_info_abi__
 	    enum ipu6_fw_isys_send_type _cmd_type = IPU_FW_ISYS_SEND_TYPE_STREAM_CAPTURE;
 
 	    unsigned int source = (unsigned int) g_state.prev_source[index];
+	    // IPU6 FW is single threaded state machine (FSM) :
+	    // Can hold a maximum of 2 capture commands at any given point of time
+	    // Keep a counter of concurrent IPU6 FW capture commands :
+	    //    - increment by 1 from STREAM_START_AND_CAPTURE_ACK and STREAM_CAPTURE_ACK
+	    //    - decrement by 1 from STREAM_START_AND_CAPTURE_DONE and STREAM_CAPTURE_DONE
+	    //    - reset to 0 STREAM_FLUSH_ACK or STREAM_CLOSE_ACK
+	    switch (type) {
+	    case IPU_FW_ISYS_RESP_TYPE_STREAM_CAPTURE_ACK:
+	    case IPU_FW_ISYS_RESP_TYPE_STREAM_START_AND_CAPTURE_ACK:
+		_cmd_count_next++;
+		_cmd_type = IPU_FW_ISYS_SEND_TYPE_STREAM_CAPTURE;
+		break;
+	    case IPU_FW_ISYS_RESP_TYPE_STREAM_CAPTURE_DONE:
+	    case IPU_FW_ISYS_RESP_TYPE_STREAM_START_AND_CAPTURE_DONE:
+		if (_cmd_count_next > 0)
+		  _cmd_count_next--;
+		_cmd_type = IPU_FW_ISYS_SEND_TYPE_STREAM_CAPTURE;
+		break;
+	    case IPU_FW_ISYS_RESP_TYPE_STREAM_START_ACK:
+	    case IPU_FW_ISYS_RESP_TYPE_STREAM_STOP_ACK:
+	    case IPU_FW_ISYS_RESP_TYPE_STREAM_FLUSH_ACK:
+	    case IPU_FW_ISYS_RESP_TYPE_STREAM_CLOSE_ACK:
+		_cmd_count_next = 0;
+		_cmd_type = IPU_FW_ISYS_SEND_TYPE_STREAM_CAPTURE;
+		break;
+	    default:
+		break;
+	    }
+	    // mirror IPU6_ISYS internal state-machine ipu6 fw capture-cmd buffering
+	    if (_cmd_count_next != g_state.capture_cmd_count) {
+		bpf_printk("C|ipu_fw_isys;/dev ipu6|%s/count|%d|ipu6-trace",
+			   ipu6_send_msg_types[_cmd_type],
+			   _cmd_count_next);
+		g_state.capture_cmd_count = _cmd_count_next;
+	    }
+
 	    if (prev_type != type) {
 	      if (!g_state.first) {
 		if (LINUX_KERNEL_VERSION > KERNEL_VERSION(5, 19, 0))
 		  bpf_vprintk("E|ipu_fw_isys;/dev ipu6|%s|ret=%s|ipu6-trace", ipu6_resp_msg_types[prev_type], "None");
 		else
 		  bpf_printk("E|ipu_fw_isys;/dev ipu6|%s|ret=%s|ipu6-trace", ipu6_resp_msg_types[prev_type], "None");
-	      }
-
-	      // IPU6 FW is single threaded state machine (FSM) :
-	      // Can hold a maximum of 2 capture commands at any given point of time
-	      // Keep a counter of concurrent IPU6 FW capture commands :
-	      //    - increment by 1 from STREAM_START_AND_CAPTURE_ACK and STREAM_CAPTURE_ACK
-	      //    - decrement by 1 from STREAM_START_AND_CAPTURE_DONE and STREAM_CAPTURE_DONE
-	      //    - reset to 0 STREAM_FLUSH_ACK or STREAM_CLOSE_ACK
-	      switch (type) {
-	      case IPU_FW_ISYS_RESP_TYPE_STREAM_CAPTURE_ACK:
-	      case IPU_FW_ISYS_RESP_TYPE_STREAM_START_AND_CAPTURE_ACK:
-		_cmd_count_next++;
-		_cmd_type = IPU_FW_ISYS_SEND_TYPE_STREAM_CAPTURE;
-		break;
-	      case IPU_FW_ISYS_RESP_TYPE_STREAM_CAPTURE_DONE:
-	      case IPU_FW_ISYS_RESP_TYPE_STREAM_START_AND_CAPTURE_DONE:
-		_cmd_count_next--;
-		_cmd_type = IPU_FW_ISYS_SEND_TYPE_STREAM_CAPTURE;
-		break;
-	      case IPU_FW_ISYS_RESP_TYPE_STREAM_START_ACK:
-	      case IPU_FW_ISYS_RESP_TYPE_STREAM_STOP_ACK:
-	      case IPU_FW_ISYS_RESP_TYPE_STREAM_FLUSH_ACK:
-	      case IPU_FW_ISYS_RESP_TYPE_STREAM_CLOSE_ACK:
-		_cmd_count_next = 0;
-		_cmd_type = IPU_FW_ISYS_SEND_TYPE_STREAM_CAPTURE;
-		break;
-	      default:
-		_cmd_count_next = g_state.capture_cmd_count;
 	      }
 
 	      resp_error = "None";
@@ -517,13 +525,6 @@ int BPF_KRETPROBE(ipu_fw_isys_get_resp_exit, struct ipu6_fw_isys_resp_info_abi__
 		g_state.state[index] = _state_next;
 	      }
 
-	      // mirror IPU6_ISYS internal state-machine ipu6 fw capture-cmd buffering
-	      if (_cmd_count_next != g_state.capture_cmd_count) {
-		bpf_printk("C|ipu_fw_isys;/dev ipu6|%s/count|%d|ipu6-trace",
-			   ipu6_send_msg_types[_cmd_type],
-			   _cmd_count_next);
-		g_state.capture_cmd_count = _cmd_count_next;
-	      }
 	      if (g_state.first) g_state.first = false;
 	    }
 	    g_state.prev_resp_t[index] = type;
@@ -737,5 +738,83 @@ int BPF_KRETPROBE(close_stream_firmware_exit, int ret)
 	u32 pid = bpf_get_current_pid_tgid()  >> 32;
 
 	bpf_printk("F|%d|ipu_isys_video|0|ret=%d|ipu6-trace", pid, ret);
+	return 0;
+}
+
+/*
+ DWC PHY
+*/
+SEC("kprobe/dwc_dphy_ifc_read_mask")
+int BPF_KPROBE(dwc_dphy_ifc_read_mask_entry, struct ipu6_isys___local *isys, u32 phy_id,
+	       u32 addr, u8 shift, u8 width)
+{
+	if (addr != IPU_DWC_DPHY_STATE)
+	  return 0;
+
+	if (g_state.phy_first) {
+	    for (u8 index = 0; index < IPU_DWC_DPHY_MAX_NUM; index++)
+	      g_state.phy_state[index] = PHY_FSM_STATE_INVALID;
+	}
+
+	g_state.phyid_state_ret = (int) phy_id;
+	return 0;
+}
+
+SEC("kretprobe/dwc_dphy_ifc_read_mask")
+int BPF_KRETPROBE(dwc_dphy_ifc_read_mask_exit, u32 ret)
+{
+	if (g_state.phyid_state_ret < 0)
+	  return 0;
+
+	for (u8 index = 0; index < IPU_DWC_DPHY_MAX_NUM; index++) {
+	  if (index != (u8) g_state.phyid_state_ret)
+	    continue;
+
+	  enum phy_fsm_state _state = g_state.phy_state[index];
+	  enum phy_fsm_state _state_next = ret;
+
+	  // DPHY state machine (FSM) : one slice per state
+	  if (_state != _state_next && _state_next < PHY_FSM_STATE_INVALID) {
+	    if (g_state.phy_first)
+	      g_state.phy_first = false;
+	    else if (_state != PHY_FSM_STATE_INVALID)
+	      bpf_printk("E|dphy-%u/fsm;/dev ipu6|%s||ipu6-trace",
+			 index,
+			 dphy_fsm_state_types[_state]);
+
+	    bpf_vprintk("B|dphy-%u/fsm;/dev ipu6|%s|prev=%s|ipu6-trace",
+			index,
+			dphy_fsm_state_types[_state_next],
+			dphy_fsm_state_types[_state]);
+	    g_state.phy_state[index] = _state_next;
+	  }
+	  g_state.phyid_state_ret = -1;
+	  break;
+	}
+	return 0;
+}
+
+static u32 get_mbps_by_hsfreq(u32 hsfreq)
+{
+	int i;
+
+	for (i = DPHY_FREQ_RANGE_NUM - 1; i >= 0; i--) {
+		if (freqranges[i].hsfreq == hsfreq)
+			return freqranges[i].default_mbps;
+	}
+
+	return 0;
+}
+
+SEC("kprobe/dwc_dphy_write_mask")
+int BPF_KPROBE(dwc_dphy_write_mask_entry, struct ipu6_isys___local *isys, u32 phy_id,
+	       u32 addr, u32 data, u8 shift, u8 width)
+{
+	if (addr != IPU_DWC_DPHY_HSFREQRANGE)
+	  return 0;
+
+	bpf_printk("C|ipu_fw_isys;/dev ipu6|dphy-%u/linkfreq|%d|ipu6-trace",
+		   phy_id,
+		   get_mbps_by_hsfreq(data));
 	return 0;
 }

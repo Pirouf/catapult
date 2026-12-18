@@ -406,39 +406,47 @@ int BPF_KRETPROBE(ipu_fw_isys_get_resp_exit, struct ipu7_insys_resp___local *res
 	    enum ipu7_insys_send_type _cmd_type = IPU_INSYS_SEND_TYPE_STREAM_CAPTURE;
 
 	    unsigned int source = (unsigned int) g_state.prev_source[index];
+	    // IPU7 FW is single threaded state machine (FSM) :
+	    // Can hold a maximum of 2 capture commands at any given point of time
+	    // Keep a counter of concurrent IPU6 FW capture commands :
+	    //    - increment by 1 from STREAM_START_AND_CAPTURE_ACK and STREAM_CAPTURE_ACK
+	    //    - decrement by 1 from STREAM_START_AND_CAPTURE_DONE and STREAM_CAPTURE_DONE
+	    //    - reset to 0 STREAM_FLUSH_ACK or STREAM_CLOSE_ACK
+	    switch (type) {
+	    case IPU_INSYS_RESP_TYPE_STREAM_CAPTURE_ACK:
+	    case IPU_INSYS_RESP_TYPE_STREAM_START_AND_CAPTURE_ACK:
+		_cmd_count_next++;
+		_cmd_type = IPU_INSYS_SEND_TYPE_STREAM_CAPTURE;
+		break;
+	    case IPU_INSYS_RESP_TYPE_STREAM_CAPTURE_DONE:
+	    case IPU_INSYS_RESP_TYPE_STREAM_START_AND_CAPTURE_DONE:
+		if (_cmd_count_next > 0)
+		  _cmd_count_next--;
+		_cmd_type = IPU_INSYS_SEND_TYPE_STREAM_CAPTURE;
+		break;
+	    case IPU_INSYS_RESP_TYPE_STREAM_ABORT_ACK:
+	    case IPU_INSYS_RESP_TYPE_STREAM_FLUSH_ACK:
+	    case IPU_INSYS_RESP_TYPE_STREAM_CLOSE_ACK:
+		_cmd_count_next = 0;
+		_cmd_type = IPU_INSYS_SEND_TYPE_STREAM_CAPTURE;
+		break;
+	    default:
+		break;
+	    }
+	    // mirror IPU7_ISYS internal state-machine ipu7 fw capture-cmd buffering
+	    if (_cmd_count_next != g_state.capture_cmd_count) {
+		bpf_printk("C|ipu_fw_isys;/dev ipu7|%s/count|%d|ipu7-trace",
+			   ipu7_send_msg_types[_cmd_type],
+			   _cmd_count_next);
+		g_state.capture_cmd_count = _cmd_count_next;
+	    }
+
 	    if (prev_type != type) {
 	      if (!g_state.first) {
 		if (LINUX_KERNEL_VERSION > KERNEL_VERSION(5, 19, 0))
 		  bpf_vprintk("E|ipu_fw_isys;/dev ipu7|%s|ret=%s|ipu7-trace", ipu7_resp_msg_types[prev_type], "None");
 		else
 		  bpf_printk("E|ipu_fw_isys;/dev ipu7|%s|ret=%s|ipu7-trace", ipu7_resp_msg_types[prev_type], "None");
-	      }
-
-	      // IPU7 FW is single threaded state machine (FSM) :
-	      // Can hold a maximum of 2 capture commands at any given point of time
-	      // Keep a counter of concurrent IPU6 FW capture commands :
-	      //    - increment by 1 from STREAM_START_AND_CAPTURE_ACK and STREAM_CAPTURE_ACK
-	      //    - decrement by 1 from STREAM_START_AND_CAPTURE_DONE and STREAM_CAPTURE_DONE
-	      //    - reset to 0 STREAM_FLUSH_ACK or STREAM_CLOSE_ACK
-	      switch (type) {
-	      case IPU_INSYS_RESP_TYPE_STREAM_CAPTURE_ACK:
-	      case IPU_INSYS_RESP_TYPE_STREAM_START_AND_CAPTURE_ACK:
-		_cmd_count_next++;
-		_cmd_type = IPU_INSYS_SEND_TYPE_STREAM_CAPTURE;
-		break;
-	      case IPU_INSYS_RESP_TYPE_STREAM_CAPTURE_DONE:
-	      case IPU_INSYS_RESP_TYPE_STREAM_START_AND_CAPTURE_DONE:
-		_cmd_count_next--;
-		_cmd_type = IPU_INSYS_SEND_TYPE_STREAM_CAPTURE;
-		break;
-	      case IPU_INSYS_RESP_TYPE_STREAM_ABORT_ACK:
-	      case IPU_INSYS_RESP_TYPE_STREAM_FLUSH_ACK:
-	      case IPU_INSYS_RESP_TYPE_STREAM_CLOSE_ACK:
-		_cmd_count_next = 0;
-		_cmd_type = IPU_INSYS_SEND_TYPE_STREAM_CAPTURE;
-		break;
-	      default:
-		_cmd_count_next = g_state.capture_cmd_count;
 	      }
 
 	      resp_error = "NONE";
@@ -533,13 +541,6 @@ int BPF_KRETPROBE(ipu_fw_isys_get_resp_exit, struct ipu7_insys_resp___local *res
 		g_state.state[index] = _state_next;
 	      }
 
-	      // mirror IPU7_ISYS internal state-machine ipu7 fw capture-cmd buffering
-	      if (_cmd_count_next != g_state.capture_cmd_count) {
-		bpf_printk("C|ipu_fw_isys;/dev ipu7|%s/count|%d|ipu7-trace",
-			   ipu7_send_msg_types[_cmd_type],
-			   _cmd_count_next);
-		g_state.capture_cmd_count = _cmd_count_next;
-	      }
 	      if (g_state.first) g_state.first = false;
 	    }
 	    g_state.prev_resp_t[index] = type;
@@ -753,5 +754,185 @@ int BPF_KRETPROBE(close_stream_firmware_exit, int ret)
 	u32 pid = bpf_get_current_pid_tgid()  >> 32;
 
 	bpf_printk("F|%d|ipu_isys_video|0|ret=%d|ipu7-trace", pid, ret);
+	return 0;
+}
+
+/*
+ CSI PHY (DWC CD-PHY), D-PHY and C-PHY alike : phy-<id>/phy_*
+*/
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, u64);
+	__type(value, u8);
+} ipu7_phy_ids SEC(".maps");
+
+#define IPU7_PHY_KEY_POWER(tid)	((u64)(tid))
+#define IPU7_PHY_KEY_READY(tid)	((u64)(tid) | (1ULL << 63))
+#define IPU7_PHY_KEY_DOWN(tid)	((u64)(tid) | (1ULL << 62))
+#define IPU7_PHY_KEY_FREQ(tid)	((u64)(tid) | (1ULL << 61))
+#define IPU7_PHY_MAX		8
+
+/*
+ PHY FSM, as seen from the driver : the DWC PHY registers are not read by
+ the driver, so transitions are the driver bring-up phases
+*/
+enum ipu7_phy_fsm {
+	IPU7_PHY_FSM_OFF = 0,
+	IPU7_PHY_FSM_CONFIG,
+	IPU7_PHY_FSM_WAIT_READY,
+	IPU7_PHY_FSM_READY,
+	IPU7_PHY_FSM_READY_TIMEOUT,
+	IPU7_PHY_FSM_POWERDOWN,
+	IPU7_PHY_FSM_N
+};
+
+static const char ipu7_phy_fsm_names[IPU7_PHY_FSM_N][24] = {
+	"PHY_OFF",
+	"PHY_CONFIG",
+	"PHY_WAIT_READY",
+	"PHY_READY",
+	"PHY_READY_TIMEOUT",
+	"PHY_POWERDOWN",
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, IPU7_PHY_MAX);
+	__type(key, u32);
+	__type(value, u8);
+} ipu7_phy_fsm_state SEC(".maps");
+
+static __always_inline void ipu7_phy_fsm_set(u32 port, u8 next)
+{
+	u32 key = port;
+	u8 *cur;
+	u8 prev;
+
+	if (port >= IPU7_PHY_MAX || next >= IPU7_PHY_FSM_N)
+	  return;
+
+	cur = bpf_map_lookup_elem(&ipu7_phy_fsm_state, &key);
+	if (!cur)
+	  return;
+
+	prev = *cur;
+	if (prev == next)
+	  return;
+	if (prev >= IPU7_PHY_FSM_N)
+	  prev = IPU7_PHY_FSM_OFF;
+
+	if (prev != IPU7_PHY_FSM_OFF)
+	  bpf_printk("E|phy-%u/phy_fsm;/dev ipu7|%s||ipu7-trace",
+		     port, ipu7_phy_fsm_names[prev]);
+	if (next != IPU7_PHY_FSM_OFF)
+	  bpf_vprintk("B|phy-%u/phy_fsm;/dev ipu7|%s|prev=%s|ipu7-trace",
+		      port, ipu7_phy_fsm_names[next], ipu7_phy_fsm_names[prev]);
+	*cur = next;
+}
+
+SEC("kprobe/ipu7_isys_csi_phy_powerup")
+int BPF_KPROBE(ipu7_isys_csi_phy_powerup_entry, struct ipu7_isys_csi2___local *csi2)
+{
+	u64 key = IPU7_PHY_KEY_POWER(bpf_get_current_pid_tgid());
+	u8 port = 0;
+
+	BPF_CORE_READ_INTO(&port, csi2, port);
+	bpf_map_update_elem(&ipu7_phy_ids, &key, &port, BPF_ANY);
+	ipu7_phy_fsm_set(port, IPU7_PHY_FSM_CONFIG);
+	return 0;
+}
+
+SEC("kretprobe/ipu7_isys_csi_phy_powerup")
+int BPF_KRETPROBE(ipu7_isys_csi_phy_powerup_exit, int ret)
+{
+	u64 key = IPU7_PHY_KEY_POWER(bpf_get_current_pid_tgid());
+	u8 *port = bpf_map_lookup_elem(&ipu7_phy_ids, &key);
+
+	if (!port)
+	  return 0;
+	if (ret < 0)
+	  ipu7_phy_fsm_set(*port, IPU7_PHY_FSM_OFF);
+	bpf_map_delete_elem(&ipu7_phy_ids, &key);
+	return 0;
+}
+
+SEC("kprobe/ipu7_isys_csi_phy_powerdown")
+int BPF_KPROBE(ipu7_isys_csi_phy_powerdown_entry, struct ipu7_isys_csi2___local *csi2)
+{
+	u64 key = IPU7_PHY_KEY_DOWN(bpf_get_current_pid_tgid());
+	u8 port = 0;
+
+	BPF_CORE_READ_INTO(&port, csi2, port);
+	bpf_map_update_elem(&ipu7_phy_ids, &key, &port, BPF_ANY);
+	ipu7_phy_fsm_set(port, IPU7_PHY_FSM_POWERDOWN);
+	return 0;
+}
+
+SEC("kretprobe/ipu7_isys_csi_phy_powerdown")
+int BPF_KRETPROBE(ipu7_isys_csi_phy_powerdown_exit)
+{
+	u64 key = IPU7_PHY_KEY_DOWN(bpf_get_current_pid_tgid());
+	u8 *port = bpf_map_lookup_elem(&ipu7_phy_ids, &key);
+
+	if (!port)
+	  return 0;
+	ipu7_phy_fsm_set(*port, IPU7_PHY_FSM_OFF);
+	bpf_map_delete_elem(&ipu7_phy_ids, &key);
+	return 0;
+}
+
+SEC("kprobe/ipu7_isys_phy_ready")
+int BPF_KPROBE(ipu7_isys_phy_ready_entry, struct ipu7_isys___local *isys, u32 id)
+{
+	u64 key = IPU7_PHY_KEY_READY(bpf_get_current_pid_tgid());
+	u8 port = id;
+
+	bpf_map_update_elem(&ipu7_phy_ids, &key, &port, BPF_ANY);
+	ipu7_phy_fsm_set(id, IPU7_PHY_FSM_WAIT_READY);
+	return 0;
+}
+
+SEC("kretprobe/ipu7_isys_phy_ready")
+int BPF_KRETPROBE(ipu7_isys_phy_ready_exit, int ret)
+{
+	u64 key = IPU7_PHY_KEY_READY(bpf_get_current_pid_tgid());
+	u8 *port = bpf_map_lookup_elem(&ipu7_phy_ids, &key);
+
+	if (!port)
+	  return 0;
+	ipu7_phy_fsm_set(*port, ret < 0 ? IPU7_PHY_FSM_READY_TIMEOUT :
+			 IPU7_PHY_FSM_READY);
+	bpf_map_delete_elem(&ipu7_phy_ids, &key);
+	return 0;
+}
+
+/*
+ Link frequency setpoint of the PHY (D-PHY or C-PHY), in Mbps :
+ ipu7_isys_phy_config() programs mbps = link_freq / 500000
+*/
+SEC("kprobe/ipu7_isys_csi2_get_link_freq")
+int BPF_KPROBE(ipu7_isys_csi2_get_link_freq_entry, struct ipu7_isys_csi2___local *csi2)
+{
+	u64 key = IPU7_PHY_KEY_FREQ(bpf_get_current_pid_tgid());
+	u8 port = 0;
+
+	BPF_CORE_READ_INTO(&port, csi2, port);
+	bpf_map_update_elem(&ipu7_phy_ids, &key, &port, BPF_ANY);
+	return 0;
+}
+
+SEC("kretprobe/ipu7_isys_csi2_get_link_freq")
+int BPF_KRETPROBE(ipu7_isys_csi2_get_link_freq_exit, long ret)
+{
+	u64 key = IPU7_PHY_KEY_FREQ(bpf_get_current_pid_tgid());
+	u8 *port = bpf_map_lookup_elem(&ipu7_phy_ids, &key);
+
+	if (!port)
+	  return 0;
+	if (ret > 0)
+	  bpf_printk("C|ipu_fw_isys;/dev ipu7|phy-%u/phy_linkfreq|%llu|ipu7-trace",
+		     *port, (u64) ret / 500000);
+	bpf_map_delete_elem(&ipu7_phy_ids, &key);
 	return 0;
 }
