@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<!--
+Copyright (c) 2026 The Chromium Authors. All rights reserved.
+Use of this source code is governed by a BSD-style license that can be
+found in the LICENSE file.
+-->
+
+<link rel="import" href="/tracing/base/unit.html">
+<link rel="import" href="/tracing/extras/importer/linux_perf/i2c_parser.html">
+
+<script>
+'use strict';
+
+/**
+ * @fileoverview Decodes the i2c messages of the Maxim GMSL SerDes: the
+ * MAX9296A and MAX96724 deserializers, and the MAX9295 and MAX96717
+ * serializers. The register maps follow the max9x and maxim-serdes drivers.
+ *
+ * Every Maxim register address is 16 bits. A write message is
+ * [reg_hi-reg_lo-val...], and a read is a 2-byte write of the register
+ * followed by a read message whose reply holds the values.
+ */
+tr.exportTo('tr.e.importer.linux_perf', function() {
+  const I2cSlice = tr.e.importer.linux_perf.I2cSlice;
+
+  // Deserializer addresses, and the chip assumed until a DEV_ID read.
+  const DES_ADDRS = new Map([
+    [0x27, 'MAX96724'],
+    [0x48, 'MAX9296A'],
+    [0x4a, 'MAX9296A'],
+    [0x68, 'MAX9296A'],
+    [0x6c, 'MAX9296A'],
+  ]);
+
+  // Power-on (physical) addresses of the MAX9295/MAX96717 serializers.
+  const SER_PHYS_ADDRS = new Set([0x40, 0x42, 0x62]);
+
+  const CHIP_BY_DEV_ID = new Map([
+    [0x94, 'MAX9296A'],
+    [0xa2, 'MAX96724'],
+    [0xa3, 'MAX96724F'],
+    [0xa4, 'MAX96724R'],
+    [0x91, 'MAX9295A'],
+    [0x93, 'MAX9295B'],
+    [0x95, 'MAX9295D'],
+    [0x9b, 'MAX9295E'],
+    [0xbf, 'MAX96717'],
+  ]);
+
+  const REG_DEV_ADDR = 0x0000;
+  const REG_DEV_ID = 0x000d;
+
+  // Deserializer writes that select or reset the GMSL link before the
+  // serializer behind it is remapped: max9x des_isolate_serial_link() and
+  // select_serial_link(), maxim-serdes select_links().
+  const DES_LINK_SELECT_REGS = {
+    MAX9296A: new Set([0x0001, 0x0010, 0x0f00]),
+    MAX96724: new Set([0x0003, 0x0006, 0x0018]),
+  };
+
+  const LINKS = ['A', 'B', 'C', 'D'];
+
+  function hex(v, digits) {
+    return '0x' + v.toString(16).padStart(digits || 2, '0');
+  }
+
+  function linkList(mask, count) {
+    const links = [];
+    for (let i = 0; i < count; i++) {
+      if (mask & (1 << i)) links.push(LINKS[i]);
+    }
+    return links.length ? links.join('+') : 'none';
+  }
+
+  function chipFamily(chip) {
+    if (!chip) return undefined;
+    if (chip.startsWith('MAX96724')) return 'MAX96724';
+    if (chip.startsWith('MAX9296')) return 'MAX9296A';
+    if (chip.startsWith('MAX9295') || chip.startsWith('MAX96717')) {
+      return 'SER';
+    }
+    return undefined;
+  }
+
+  const MAX9296A_REGS = new Map([
+    [0x0000, 'REG0 (DEV_ADDR)'],
+    [0x0001, 'REG1 (TX_RATE/RX_RATE/DIS_REM_CC)'],
+    [0x0002, 'REG2 (VID_EN)'],
+    [0x0003, 'REG3'],
+    [0x0004, 'REG4'],
+    [0x0005, 'REG5'],
+    [0x0006, 'REG6'],
+    [0x000d, 'REG13 (DEV_ID)'],
+    [0x000e, 'REG14 (DEV_REV)'],
+    [0x0010, 'CTRL0 (LINK_CFG/AUTO_LINK/RESET)'],
+    [0x0011, 'CTRL1'],
+    [0x0012, 'CTRL2'],
+    [0x0013, 'CTRL3 (LOCKED)'],
+    [0x0028, 'MIPI_TX0'],
+    [0x0038, 'IO_CHK0'],
+    [0x0160, 'VIDEO_PIPE_EN'],
+    [0x0161, 'VIDEO_PIPE_SEL'],
+    [0x0240, 'PATGEN_0'],
+    [0x0241, 'PATGEN_1'],
+    [0x0242, 'VS_DLY_2'],
+    [0x0245, 'VS_HIGH_2'],
+    [0x0248, 'VS_LOW_2'],
+    [0x024b, 'V2H_2'],
+    [0x024e, 'HS_HIGH_1'],
+    [0x0250, 'HS_LOW_1'],
+    [0x0252, 'HS_CNT_1'],
+    [0x0254, 'V2D_2'],
+    [0x0257, 'DE_HIGH_1'],
+    [0x0259, 'DE_LOW_1'],
+    [0x025b, 'DE_CNT_1'],
+    [0x025d, 'GRAD_INCR'],
+    [0x025e, 'CHKR_COLOR_A_L'],
+    [0x0261, 'CHKR_COLOR_B_L'],
+    [0x0264, 'CHKR_RPT_A'],
+    [0x0265, 'CHKR_RPT_B'],
+    [0x0266, 'CHKR_ALT'],
+    [0x03e0, 'FSYNC_0'],
+    [0x03e5, 'FSYNC_PERIOD[0]'],
+    [0x03e6, 'FSYNC_PERIOD[1]'],
+    [0x03e7, 'FSYNC_PERIOD[2]'],
+    [0x03e8, 'FSYNC_8'],
+    [0x03e9, 'FSYNC_9'],
+    [0x03ef, 'FSYNC_15'],
+    [0x03f1, 'FSYNC_17'],
+    [0x0f00, 'GMSL1_EN (LINK_EN)'],
+  ]);
+
+  const MAX96724_REGS = new Map([
+    [0x0000, 'REG0 (DEV_ADDR)'],
+    [0x0001, 'REG1'],
+    [0x0003, 'REG3 (REM_CC: DIS_REM_CC per link/port)'],
+    [0x0006, 'REG6 (LINK_EN/GMSL2)'],
+    [0x0009, 'DEBUG_EXTRA'],
+    [0x000a, 'CTRL12 (LINK_B LOCKED)'],
+    [0x000b, 'CTRL13 (LINK_C LOCKED)'],
+    [0x000c, 'CTRL14 (LINK_D LOCKED)'],
+    [0x000d, 'REG13 (DEV_ID)'],
+    [0x0010, 'REG26 (LINK_A/B TX_RATE/RX_RATE)'],
+    [0x0011, 'REG27 (LINK_C/D TX_RATE/RX_RATE)'],
+    [0x0013, 'PWR1 (RESET_ALL)'],
+    [0x0018, 'CTRL1 (RESET_ONESHOT per link)'],
+    [0x001a, 'CTRL3 (LINK_A LOCKED)'],
+    [0x004c, 'DEV_REV'],
+    [0x00e0, 'PU_LF'],
+    [0x00e1, 'LF[A/B]'],
+    [0x00e2, 'LF[C/D]'],
+    [0x00f0, 'VIDEO_PIPE_SEL[0/1]'],
+    [0x00f1, 'VIDEO_PIPE_SEL[2/3]'],
+    [0x00f2, 'VIDEO_PIPE_SEL[4/5]'],
+    [0x00f3, 'VIDEO_PIPE_SEL[6/7]'],
+    [0x00f4, 'VIDEO_PIPE_EN'],
+    [0x04a0, 'FSYNC_0'],
+    [0x04a5, 'FSYNC_PERIOD[0]'],
+    [0x04a6, 'FSYNC_PERIOD[1]'],
+    [0x04a7, 'FSYNC_PERIOD[2]'],
+    [0x04a8, 'FSYNC_8'],
+    [0x04a9, 'FSYNC_9'],
+    [0x04af, 'FSYNC_15'],
+    [0x04b1, 'FSYNC_17'],
+    [0x08ca, 'MIPI_CTRL_SEL'],
+    [0x1050, 'PATGEN_0'],
+    [0x1051, 'PATGEN_1'],
+    [0x1052, 'VS_DLY_2'],
+    [0x1055, 'VS_HIGH_2'],
+    [0x1058, 'VS_LOW_2'],
+    [0x105b, 'V2H_2'],
+    [0x105e, 'HS_HIGH_1'],
+    [0x1060, 'HS_LOW_1'],
+    [0x1062, 'HS_CNT_1'],
+    [0x1064, 'V2D_2'],
+    [0x1067, 'DE_HIGH_1'],
+    [0x1069, 'DE_LOW_1'],
+    [0x106b, 'DE_CNT_1'],
+    [0x106d, 'GRAD_INCR'],
+    [0x106e, 'CHKR_COLOR_A_L'],
+    [0x1071, 'CHKR_COLOR_B_L'],
+    [0x1074, 'CHKR_RPT_A'],
+    [0x1075, 'CHKR_RPT_B'],
+    [0x1076, 'CHKR_ALT'],
+    [0x11f0, 'DE_DET'],
+    [0x11f1, 'HS_DET'],
+    [0x11f2, 'VS_DET'],
+    [0x11f3, 'HS_POL'],
+    [0x11f4, 'VS_POL'],
+  ]);
+
+  // Register numbers in a MIPI_TX controller block are the offset in decimal.
+  function mipiTxName(ctrl, off) {
+    const name = 'MIPI_TX' + off + '[' + ctrl + ']';
+    if (off === 0x03) return name + ' (DESKEW_INIT)';
+    if (off === 0x04) return name + ' (DESKEW_PER)';
+    if (off === 0x0a) return name + ' (LANE_CNT)';
+    if (off === 0x0b) return name + ' (MAP_EN_L)';
+    if (off === 0x0c) return name + ' (MAP_EN_H)';
+    if (off >= 0x0d && off <= 0x2c) {
+      const map = (off - 0x0d) >> 1;
+      return name + ((off - 0x0d) & 1 ? ' (MAP_DST_' : ' (MAP_SRC_') +
+          map + ')';
+    }
+    if (off >= 0x2d && off <= 0x30) {
+      const map = (off - 0x2d) * 4;
+      return name + ' (MAP_DPHY_DEST_' + map + '..' + (map + 3) + ')';
+    }
+    if (off === 0x33) return name + ' (ALT_MEM)';
+    return name;
+  }
+
+  function max9296aRegName(reg) {
+    const fixed = MAX9296A_REGS.get(reg);
+    if (fixed) return fixed;
+    if (reg >= 0x0050 && reg <= 0x0053) {
+      return 'RX50[' + (reg - 0x50) + '] (STR_SEL)';
+    }
+    if (reg >= 0x01dc && reg < 0x025c && (reg - 0x01dc) % 0x20 === 0) {
+      return 'VPRBS[' + ((reg - 0x01dc) / 0x20) + ']';
+    }
+    if (reg >= 0x02b0 && reg < 0x02e0) {
+      const n = Math.floor((reg - 0x02b0) / 3);
+      return 'GPIO' + n + '_' + 'ABC'[(reg - 0x02b0) % 3];
+    }
+    if (reg >= 0x0308 && reg < 0x0330) {
+      const name = 'BACKTOP' + (reg - 0x0307);
+      if (reg === 0x0313) return name + ' (CSI_OUT_EN)';
+      if (reg >= 0x031d && reg <= 0x0326 && (reg - 0x031d) % 3 === 0) {
+        return name + ' (PHY' + ((reg - 0x031d) / 3) + ' DPLL_FREQ)';
+      }
+      return name;
+    }
+    if (reg >= 0x0330 && reg < 0x0350) {
+      const name = 'MIPI_PHY' + (reg - 0x0330);
+      if (reg === 0x0330) return name + ' (PHY_MODE)';
+      if (reg === 0x0332) return name + ' (PHY_EN)';
+      if (reg === 0x0333 || reg === 0x0334) return name + ' (LANE_MAP)';
+      if (reg === 0x0335 || reg === 0x0336) return name + ' (POLARITY)';
+      return name;
+    }
+    if (reg >= 0x0400 && reg < 0x0500) {
+      return mipiTxName((reg - 0x0400) >> 6, (reg - 0x0400) & 0x3f);
+    }
+    if (reg >= 0x0500 && reg < 0x0540) {
+      return 'MAP_SRCDST_H[' + ((reg - 0x0500) >> 4) + '][' +
+          ((reg - 0x0500) & 0xf) + ']';
+    }
+    if (reg >= 0x1400 && reg < 0x1600) {
+      return 'RLMS' + (reg & 0xff).toString(16).toUpperCase() +
+          '[' + LINKS[(reg - 0x1400) >> 8] + ']';
+    }
+    if (reg >= 0x1c00 && reg < 0x2000 && (reg & 0xff) === 0) {
+      return 'DPLL_0[' + ((reg - 0x1c00) >> 8) + '] (DPLL_RESET)';
+    }
+    return undefined;
+  }
+
+  function max96724RegName(reg) {
+    const fixed = MAX96724_REGS.get(reg);
+    if (fixed) return fixed;
+    if (reg >= 0x0100 && reg < 0x0190 && (reg - 0x0100) % 0x12 === 0) {
+      return 'VID_TX[' + ((reg - 0x0100) / 0x12) + ']';
+    }
+    if (reg >= 0x01dc && reg < 0x02dc && (reg - 0x01dc) % 0x20 === 0) {
+      return 'VPRBS[' + ((reg - 0x01dc) / 0x20) + ']';
+    }
+    if (reg >= 0x0300 && reg < 0x0333) {
+      const n = Math.floor((reg - 0x0300) / 3);
+      return 'GPIO' + n + '_' + 'ABC'[(reg - 0x0300) % 3];
+    }
+    if (reg >= 0x0400 && reg < 0x0440) {
+      const name = 'BACKTOP' + (reg - 0x03ff);
+      if (reg === 0x040b) return name + ' (CSI_OUT_EN)';
+      if (reg >= 0x0415 && reg <= 0x041e && (reg - 0x0415) % 3 === 0) {
+        return name + ' (PHY' + ((reg - 0x0415) / 3) + ' DPLL_FREQ)';
+      }
+      return name;
+    }
+    if (reg >= 0x0800 && reg < 0x0840) {
+      return 'MAP_SRCDST_H[' + ((reg - 0x0800) >> 4) + '][' +
+          ((reg - 0x0800) & 0xf) + ']';
+    }
+    if (reg >= 0x08a0 && reg < 0x0900) {
+      const name = 'MIPI_PHY' + (reg - 0x08a0);
+      if (reg === 0x08a0) return name + ' (PHY_MODE)';
+      if (reg === 0x08a2) return name + ' (PHY_EN)';
+      if (reg === 0x08a3 || reg === 0x08a4) return name + ' (LANE_MAP)';
+      if (reg === 0x08a5 || reg === 0x08a6) return name + ' (POLARITY)';
+      return name;
+    }
+    if (reg >= 0x0900 && reg < 0x0a00) {
+      return mipiTxName((reg - 0x0900) >> 6, (reg - 0x0900) & 0x3f);
+    }
+    if (reg >= 0x1400 && reg < 0x1800) {
+      return 'RLMS' + (reg & 0xff).toString(16).toUpperCase() +
+          '[' + LINKS[(reg - 0x1400) >> 8] + ']';
+    }
+    if (reg >= 0x1c00 && reg < 0x2000 && (reg & 0xff) === 0) {
+      return 'DPLL_0[' + ((reg - 0x1c00) >> 8) + '] (DPLL_RESET)';
+    }
+    return undefined;
+  }
+
+  const SER_REG_NAMES = new Map([
+    [0x0001, 'REG1 (TX_RATE/RX_RATE)'],
+    [0x0002, 'REG2 (VID_TX_EN per pipe)'],
+    [0x0003, 'REG3'],
+    [0x0006, 'REG6'],
+    [0x000e, 'REG14 (DEV_REV)'],
+    [0x0010, 'CTRL0 (RESET/REG_ENABLE)'],
+    [0x0013, 'CTRL3 (LOCKED)'],
+    [0x0040, 'I2C_0'],
+    [0x0041, 'I2C_1'],
+    [0x007b, 'CFGI_INFOFR TR3 (stream ID)'],
+    [0x0083, 'CFGL_SPI TR3 (stream ID)'],
+    [0x008b, 'CFGC_CC TR3 (stream ID)'],
+    [0x0093, 'CFGL_GPIO TR3 (stream ID)'],
+    [0x00a3, 'CFGL_IIC_X TR3 (stream ID)'],
+    [0x00ab, 'CFGL_IIC_Y TR3 (stream ID)'],
+    [0x0302, 'CMU2'],
+    [0x03f0, 'REF_VTG0 (refclk gen)'],
+    [0x03f1, 'REF_VTG1 (refclk GPIO)'],
+    [0x056f, 'PIO_SLEW_0'],
+    [0x0570, 'PIO_SLEW_1'],
+    [0x0571, 'PIO_SLEW_2'],
+  ]);
+
+  const SER_PIPES = 'XYZU';
+
+  function serRegName(reg) {
+    if (reg === REG_DEV_ADDR) return 'REG0 (DEV_ADDR)';
+    if (reg === REG_DEV_ID) return 'REG13 (DEV_ID)';
+    if (reg >= 0x0042 && reg <= 0x0045) {
+      return ['I2C_2 (SRC_A)', 'I2C_3 (DST_A)', 'I2C_4 (SRC_B)',
+        'I2C_5 (DST_B)'][reg - 0x0042];
+    }
+    if (SER_REG_NAMES.has(reg)) return SER_REG_NAMES.get(reg);
+    if (reg >= 0x0050 && reg <= 0x005f) {
+      const pipe = SER_PIPES[(reg - 0x0050) >> 2];
+      const n = (reg - 0x0050) & 3;
+      return 'TX' + n + ' pipe ' + pipe + (n === 3 ? ' (TX_STR_SEL)' : '');
+    }
+    if (reg >= 0x0100 && reg < 0x0120) {
+      return 'VID_TX pipe ' + SER_PIPES[(reg - 0x0100) >> 3] + '[' +
+          ((reg - 0x0100) & 7) + ']';
+    }
+    if (reg >= 0x02be && reg < 0x02be + 3 * 11) {
+      const n = Math.floor((reg - 0x02be) / 3);
+      return 'GPIO' + n + '_' + 'ABC'[(reg - 0x02be) % 3];
+    }
+    if (reg >= 0x0308 && reg <= 0x0320) {
+      return 'FRONTTOP_' + (reg - 0x0308);
+    }
+    if (reg >= 0x0330 && reg <= 0x034f) return 'MIPI_RX' + (reg - 0x0330);
+    if (reg >= 0x0380 && reg <= 0x03af) {
+      return 'MIPI_RX_EXT' + (reg - 0x0378);
+    }
+    return undefined;
+  }
+
+  /**
+   * Friendly name of a register of a chip, or undefined when unknown.
+   */
+  function registerName(chip, reg) {
+    switch (chipFamily(chip)) {
+      case 'MAX9296A': return max9296aRegName(reg);
+      case 'MAX96724': return max96724RegName(reg);
+      case 'SER': return serRegName(reg);
+    }
+    return undefined;
+  }
+
+  /**
+   * Field decode of the value of a register, or undefined.
+   */
+  function decodeValue(chip, reg, val) {
+    if (reg === REG_DEV_ID) {
+      return 'DEV_ID ' + (CHIP_BY_DEV_ID.get(val) || 'unknown');
+    }
+    if (reg === REG_DEV_ADDR) return 'DEV_ADDR=' + hex(val >> 1);
+
+    const family = chipFamily(chip);
+    if (family === 'MAX9296A') {
+      if (reg === 0x0010) {
+        const cfg = val & 0x3;
+        const resets = [];
+        if (val & 0x20) resets.push('RESET_ONESHOT');
+        if (val & 0x40) resets.push('RESET_LINK');
+        if (val & 0x80) resets.push('RESET_ALL');
+        return 'LINK_CFG=' + cfg + ' (' +
+            ['dual', 'link A', 'link B', 'splitter A+B'][cfg] +
+            ') AUTO_LINK=' + ((val >> 4) & 1) +
+            (resets.length ? ' ' + resets.join(' ') : '');
+      }
+      if (reg === 0x0001) return 'DIS_REM_CC=' + ((val >> 4) & 1);
+      if (reg === 0x0013) return 'LOCKED=' + ((val >> 3) & 1);
+      if (reg === 0x0f00) return 'GMSL1 LINK_EN=' + linkList(val & 0x3, 2);
+    } else if (family === 'MAX96724') {
+      if (reg === 0x0006) {
+        return 'LINK_EN=' + linkList(val & 0xf, 4) +
+            ' GMSL2=' + linkList(val >> 4, 4);
+      }
+      if (reg === 0x0003) {
+        // DIS_REM_CC: 2 bits per link, one per port; a cleared bit enables
+        // the remote control channel of the port.
+        const on = [];
+        for (let link = 0; link < 4; link++) {
+          for (let port = 0; port < 2; port++) {
+            if (!(val & (1 << (link * 2 + port)))) {
+              on.push(LINKS[link] + port);
+            }
+          }
+        }
+        return 'remote CC on: ' + (on.length ? on.join(',') : 'none');
+      }
+      if (reg === 0x0018) return 'RESET_ONESHOT=' + linkList(val & 0xf, 4);
+      if (reg === 0x0013) return 'RESET_ALL=' + ((val >> 6) & 1);
+      if (reg === 0x001a || (reg >= 0x000a && reg <= 0x000c)) {
+        return 'LOCKED=' + ((val >> 3) & 1);
+      }
+    } else if (family === 'SER') {
+      if (reg >= 0x0042 && reg <= 0x0045) return 'addr=' + hex(val >> 1);
+    }
+    return undefined;
+  }
+
+  function deviceKey(adapter, addr) {
+    return adapter + ':' + addr;
+  }
+
+  /**
+   * Register and values of a message of a 16-bit register Maxim device:
+   * a write is [reg_hi, reg_lo, values...], and the register of a read or a
+   * reply comes from the preceding write of the same transfer.
+   */
+  function messageRegister(i2c) {
+    if (i2c.op === 'write') {
+      if (i2c.bytes.length < 2) return undefined;
+      return {
+        reg: (i2c.bytes[0] << 8) | i2c.bytes[1],
+        values: i2c.bytes.slice(2),
+      };
+    }
+    const msgs = i2c.transfer.msgs;
+    const idx = msgs.indexOf(i2c);
+    for (let i = idx - 1; i >= 0; i--) {
+      const prev = msgs[i];
+      if (prev.addr !== i2c.addr || prev.op !== 'write') continue;
+      if (prev.bytes.length !== 2) return undefined;
+      return {
+        reg: (prev.bytes[0] << 8) | prev.bytes[1],
+        values: i2c.op === 'reply' ? i2c.bytes : [],
+      };
+    }
+    return undefined;
+  }
+
+  function collectI2cSlices(model) {
+    const slices = [];
+    for (const thread of model.getAllThreads()) {
+      for (const slice of thread.sliceGroup.slices) {
+        if (slice instanceof I2cSlice && slice.i2c) slices.push(slice);
+      }
+    }
+    slices.sort((a, b) => a.start - b.start);
+    return slices;
+  }
+
+  // The link select writes that lead to a remap are the ones since the
+  // previous remap, and at most this long before it.
+  const REMAP_LEAD_WINDOW_MS = 5000;
+
+  // A translated message follows its link mux message within this delay.
+  const ATR_MIRROR_WINDOW_MS = 0.2;
+  const ATR_MIN_MIRRORS = 2;
+
+  /**
+   * Analyses all the i2c slices of a model:
+   *  - devices: Map deviceKey -> { key, adapter, addr, role ('des'|'ser'|
+   *    'other'), chip, chipSource ('DEV_ID'|'address'|'remap'|'ATR'),
+   *    physAddr, muxAdapters (ATR alias), aliasOf (link mux side device) }
+   *  - bySlice: Map slice -> { device, reg, regName, values, decoded,
+   *    remap, leadsTo }
+   *  - remaps: [{ slice, ts, adapter, phys, virt, serChip, leading, verify }]
+   */
+  function analyze(model) {
+    const slices = collectI2cSlices(model);
+    const devices = new Map();
+    const bySlice = new Map();
+    const remaps = [];
+    const virtOf = new Map();
+
+    function getDevice(adapter, addr) {
+      const key = deviceKey(adapter, addr);
+      let dev = devices.get(key);
+      if (!dev) {
+        dev = {key, adapter, addr, role: 'other', chip: undefined,
+          chipSource: undefined};
+        if (DES_ADDRS.has(addr)) {
+          dev.role = 'des';
+          dev.chip = DES_ADDRS.get(addr);
+          dev.chipSource = 'address';
+        } else if (SER_PHYS_ADDRS.has(addr)) {
+          dev.role = 'ser';
+          dev.chip = 'MAX9295/MAX96717';
+          dev.chipSource = 'address';
+        }
+        devices.set(key, dev);
+      }
+      return dev;
+    }
+
+    // Serializer remaps: a REG0 (DEV_ADDR) write to a physical address.
+    for (const slice of slices) {
+      const i2c = slice.i2c;
+      if (i2c.op !== 'write' || !SER_PHYS_ADDRS.has(i2c.addr)) continue;
+      const r = messageRegister(i2c);
+      if (!r || r.reg !== REG_DEV_ADDR || r.values.length < 1) continue;
+      const virt = r.values[0] >> 1;
+      if (virt === i2c.addr) continue;
+      remaps.push({slice, ts: slice.start, adapter: i2c.adapter,
+        phys: i2c.addr, virt, serChip: undefined, leading: [],
+        verify: undefined});
+      virtOf.set(deviceKey(i2c.adapter, virt), i2c.addr);
+    }
+
+    for (const [key, phys] of virtOf) {
+      const [adapter, addr] = key.split(':').map(x => parseInt(x));
+      const dev = getDevice(adapter, addr);
+      dev.role = 'ser';
+      dev.chip = 'MAX9295/MAX96717';
+      dev.chipSource = 'remap';
+      dev.physAddr = phys;
+    }
+
+    // Serializers remapped before the trace started: the deserializer i2c
+    // address translator forwards each message of a link mux adapter at the
+    // physical address as the same message on the parent adapter at the
+    // virtual address.
+    const aliasVotes = new Map();
+    for (let i = 0; i < slices.length; i++) {
+      const i2c = slices[i].i2c;
+      if (i2c.op !== 'write' || !SER_PHYS_ADDRS.has(i2c.addr)) continue;
+      for (let j = i + 1; j < slices.length; j++) {
+        const other = slices[j];
+        if (other.start - slices[i].start > ATR_MIRROR_WINDOW_MS) break;
+        const o = other.i2c;
+        if (o.op !== 'write' || o.adapter === i2c.adapter ||
+            o.addr === i2c.addr || SER_PHYS_ADDRS.has(o.addr) ||
+            DES_ADDRS.has(o.addr) || o.bytes.join() !== i2c.bytes.join()) {
+          continue;
+        }
+        const key = deviceKey(o.adapter, o.addr);
+        let vote = aliasVotes.get(key);
+        if (!vote) {
+          vote = {adapter: o.adapter, addr: o.addr, phys: i2c.addr,
+            muxAdapters: new Set(), count: 0};
+          aliasVotes.set(key, vote);
+        }
+        vote.count++;
+        vote.muxAdapters.add(i2c.adapter);
+        break;
+      }
+    }
+    for (const vote of aliasVotes.values()) {
+      if (vote.count < ATR_MIN_MIRRORS) continue;
+      const dev = getDevice(vote.adapter, vote.addr);
+      if (dev.role !== 'other') continue;
+      dev.role = 'ser';
+      dev.chip = 'MAX9295/MAX96717';
+      dev.chipSource = 'ATR';
+      dev.physAddr = vote.phys;
+      dev.muxAdapters = [...vote.muxAdapters];
+      for (const mux of vote.muxAdapters) {
+        const muxDev = getDevice(mux, vote.phys);
+        muxDev.aliasOf = dev;
+      }
+    }
+
+    // Chip identification from the DEV_ID replies.
+    for (const slice of slices) {
+      const i2c = slice.i2c;
+      const dev = getDevice(i2c.adapter, i2c.addr);
+      if (dev.role === 'other' || i2c.op !== 'reply') continue;
+      const r = messageRegister(i2c);
+      if (!r || r.reg !== REG_DEV_ID || !r.values.length) continue;
+      const chip = CHIP_BY_DEV_ID.get(r.values[0]);
+      if (chip) {
+        dev.chip = chip;
+        dev.chipSource = 'DEV_ID';
+      }
+    }
+
+    // The chip of a remapped serializer is the one read at either address.
+    for (const remap of remaps) {
+      const phys = devices.get(deviceKey(remap.adapter, remap.phys));
+      const virt = devices.get(deviceKey(remap.adapter, remap.virt));
+      for (const dev of [virt, phys]) {
+        if (dev && dev.chipSource === 'DEV_ID') {
+          remap.serChip = dev.chip;
+          break;
+        }
+      }
+      if (remap.serChip && virt && virt.chipSource !== 'DEV_ID') {
+        virt.chip = remap.serChip;
+      }
+      if (remap.serChip && phys && phys.chipSource !== 'DEV_ID') {
+        phys.chip = remap.serChip;
+      }
+    }
+
+    // Per message decode.
+    for (const muxDev of devices.values()) {
+      const alias = muxDev.aliasOf;
+      if (!alias) continue;
+      if (muxDev.chipSource === 'DEV_ID' && alias.chipSource !== 'DEV_ID') {
+        alias.chip = muxDev.chip;
+      } else if (alias.chipSource === 'DEV_ID' &&
+                 muxDev.chipSource !== 'DEV_ID') {
+        muxDev.chip = alias.chip;
+      }
+    }
+
+    for (const slice of slices) {
+      const i2c = slice.i2c;
+      const dev = getDevice(i2c.adapter, i2c.addr);
+      const info = {device: dev, reg: undefined, regName: undefined,
+        values: [], decoded: undefined, remap: undefined, leadsTo: []};
+      if (dev.role !== 'other') {
+        const r = messageRegister(i2c);
+        if (r) {
+          info.reg = r.reg;
+          info.values = r.values;
+          info.regName = registerName(dev.chip, r.reg);
+          if (r.values.length === 1 && i2c.op !== 'read') {
+            info.decoded = decodeValue(dev.chip, r.reg, r.values[0]);
+          }
+        }
+      }
+      bySlice.set(slice, info);
+    }
+
+    // Link select writes of the deserializers that lead to each remap.
+    let prevTs = -Infinity;
+    for (const remap of remaps) {
+      bySlice.get(remap.slice).remap = remap;
+      const from = Math.max(prevTs, remap.ts - REMAP_LEAD_WINDOW_MS);
+      let candidates = [];
+      for (const slice of slices) {
+        if (slice.start <= from) continue;
+        if (slice.start >= remap.ts) break;
+        const info = bySlice.get(slice);
+        const dev = info.device;
+        const regs = DES_LINK_SELECT_REGS[chipFamily(dev.chip)];
+        if (dev.role !== 'des' || slice.i2c.op !== 'write' || !regs ||
+            !regs.has(info.reg) || !info.values.length) {
+          continue;
+        }
+        candidates.push(slice);
+      }
+      const sameAdapter = candidates.filter(
+          s => s.i2c.adapter === remap.adapter);
+      if (sameAdapter.length) candidates = sameAdapter;
+      remap.leading = candidates;
+      for (const slice of candidates) bySlice.get(slice).leadsTo.push(remap);
+      prevTs = remap.ts;
+    }
+
+    // First successful access at the new address.
+    for (const remap of remaps) {
+      for (const slice of slices) {
+        if (slice.start <= remap.ts) continue;
+        const i2c = slice.i2c;
+        if (i2c.adapter !== remap.adapter || i2c.addr !== remap.virt) {
+          continue;
+        }
+        if (i2c.transfer.ret === undefined || i2c.transfer.ret < 0) continue;
+        const info = bySlice.get(slice);
+        remap.verify = {slice, text: (info.decoded ||
+            (info.regName || 'access')) + ' after ' +
+            tr.b.Unit.byName.timeDurationInMs.format(slice.start - remap.ts)};
+        break;
+      }
+    }
+
+    return {devices, bySlice, remaps};
+  }
+
+  const analysisCache = new WeakMap();
+
+  /**
+   * Cached analyze() of the model of the slice.
+   */
+  function analyzeForSlice(slice) {
+    const model = slice.parentContainer && slice.parentContainer.model;
+    if (!model) return undefined;
+    let result = analysisCache.get(model);
+    if (!result) {
+      result = analyze(model);
+      analysisCache.set(model, result);
+    }
+    return result;
+  }
+
+  function formatAddr(addr) {
+    return hex(addr);
+  }
+
+  function formatReg(reg) {
+    return hex(reg, 4);
+  }
+
+  function formatBytes(bytes) {
+    return bytes.map(b => b.toString(16).padStart(2, '0')).join(' ');
+  }
+
+  return {
+    I2cGmsl: {
+      DES_ADDRS,
+      SER_PHYS_ADDRS,
+      CHIP_BY_DEV_ID,
+      registerName,
+      decodeValue,
+      messageRegister,
+      analyze,
+      analyzeForSlice,
+      formatAddr,
+      formatReg,
+      formatBytes,
+    },
+  };
+});
+</script>

@@ -183,6 +183,12 @@ using custom elements specialized for different event types.
       eventsByTagName.forEach(function(events, typeInfo) {
         newSubViews.push(createSubView(typeInfo, events));
       });
+      for (const extra of ASV.getExtraViewsForSelection(this.selection)) {
+        const subView = document.createElement(extra.tagName);
+        subView.tabLabel = extra.title + ' (' + extra.events.length + ')';
+        subView.selection = extra.events;
+        newSubViews.push(subView);
+      }
 
       this.tabView_.resetSubViews(newSubViews);
     },

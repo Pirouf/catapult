@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<!--
+Copyright (c) 2026 The Chromium Authors. All rights reserved.
+Use of this source code is governed by a BSD-style license that can be
+found in the LICENSE file.
+-->
+
+<link rel="import" href="/tracing/core/test_utils.html">
+<link rel="import" href="/tracing/extras/importer/linux_perf/ftrace_importer.html">
+<link rel="import"
+    href="/tracing/extras/importer/linux_perf/i2c_gmsl_decoder.html">
+
+<script>
+'use strict';
+
+tr.b.unittest.testSuite(function() {
+  const G = tr.e.importer.linux_perf.I2cGmsl;
+
+  function makeLines(build) {
+    const lines = [];
+    let t = 100;
+    function ev(name, rest) {
+      t += 0.00005;
+      lines.push(' kworker/1:1-80    (   80) [001] ..... ' + t.toFixed(6) +
+          ': ' + name + ': ' + rest);
+    }
+    build({
+      rd(bus, a, reg, val, ret) {
+        ev('i2c_write', `i2c-${bus} #0 a=${a} f=0000 l=2 [${reg}]`);
+        ev('i2c_read', `i2c-${bus} #1 a=${a} f=0001 l=1`);
+        if (val !== undefined) {
+          ev('i2c_reply', `i2c-${bus} #1 a=${a} f=0001 l=1 [${val}]`);
+        }
+        ev('i2c_result', `i2c-${bus} n=2 ret=${ret === undefined ? 2 : ret}`);
+      },
+      wr(bus, a, data) {
+        ev('i2c_write', `i2c-${bus} #0 a=${a} f=0000 l=3 [${data}]`);
+        ev('i2c_result', `i2c-${bus} n=1 ret=1`);
+      },
+    });
+    return lines.join('\n');
+  }
+
+  function analyzeLines(text) {
+    const m = tr.c.TestUtils.newModelWithEvents([text], {
+      shiftWorldToZero: false,
+    });
+    const slices = [];
+    for (const t of m.getAllThreads()) slices.push(...t.sliceGroup.slices);
+    slices.sort((a, b) => a.start - b.start);
+    return {slices, analysis: G.analyzeForSlice(slices[0])};
+  }
+
+  test('serializerRemap', function() {
+    const {slices, analysis} = analyzeLines(makeLines(({rd, wr}) => {
+      rd(2, '027', '00-0d', 'a2');
+      wr(2, '027', '00-06-f1');
+      wr(2, '027', '00-03-fe');
+      rd(2, '045', '00-0d', undefined, -6);
+      rd(2, '040', '00-0d', '95');
+      wr(2, '040', '00-00-8a');
+      rd(2, '045', '00-0d', '95');
+    }));
+
+    const des = analysis.devices.get('2:39');
+    assert.strictEqual(des.role, 'des');
+    assert.strictEqual(des.chip, 'MAX96724');
+
+    assert.strictEqual(analysis.remaps.length, 1);
+    const remap = analysis.remaps[0];
+    assert.strictEqual(remap.phys, 0x40);
+    assert.strictEqual(remap.virt, 0x45);
+    assert.strictEqual(remap.serChip, 'MAX9295D');
+    assert.deepEqual(remap.leading.map(s => analysis.bySlice.get(s).reg),
+        [0x0006, 0x0003]);
+    assert.strictEqual(remap.verify.slice.start, slices[slices.length - 3]
+        .start);
+
+    const virt = analysis.devices.get('2:69');
+    assert.strictEqual(virt.role, 'ser');
+    assert.strictEqual(virt.physAddr, 0x40);
+
+    const nack = slices.find(s => s.i2c.addr === 0x45);
+    assert.strictEqual(nack.i2c.transfer.ret, -6);
+
+    const info = analysis.bySlice.get(remap.slice);
+    assert.strictEqual(info.regName, 'REG0 (DEV_ADDR)');
+    assert.strictEqual(info.decoded, 'DEV_ADDR=0x45');
+  });
+
+  test('atrAliasOfRemappedSerializer', function() {
+    const {analysis} = analyzeLines(makeLines(({rd}) => {
+      for (let i = 0; i < 2; i++) {
+        rd(23, '062', '03-20', '06');
+        rd(2, '045', '03-20', '06');
+      }
+    }));
+    const alias = analysis.devices.get('2:69');
+    assert.strictEqual(alias.role, 'ser');
+    assert.strictEqual(alias.physAddr, 0x62);
+    assert.deepEqual(alias.muxAdapters, [23]);
+    assert.strictEqual(analysis.devices.get('23:98').aliasOf, alias);
+    assert.strictEqual(analysis.remaps.length, 0);
+  });
+});
+</script>

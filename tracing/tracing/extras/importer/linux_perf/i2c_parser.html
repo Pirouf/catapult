@@ -6,6 +6,7 @@ found in the LICENSE file.
 -->
 
 <link rel="import" href="/tracing/extras/importer/linux_perf/parser.html">
+<link rel="import" href="/tracing/model/thread_slice.html">
 
 <script>
 'use strict';
@@ -16,6 +17,29 @@ found in the LICENSE file.
 tr.exportTo('tr.e.importer.linux_perf', function() {
   const ColorScheme = tr.b.ColorScheme;
   const Parser = tr.e.importer.linux_perf.Parser;
+  const ThreadSlice = tr.model.ThreadSlice;
+
+  /**
+   * A slice for one i2c message. |i2c| holds the parsed message:
+   * { adapter, msg, addr, flags, len, op ('write'|'read'|'reply'), bytes,
+   *   transfer }, where |transfer| groups the messages of one i2c_transfer()
+   * up to its i2c_result: { id, adapter, msgs, n, ret }.
+   * @constructor
+   */
+  function I2cSlice(cat, title, colorId, start, args, duration, i2c) {
+    ThreadSlice.call(this, cat, title, colorId, start, args, duration);
+    this.i2c = i2c;
+  }
+
+  I2cSlice.prototype = {
+    __proto__: ThreadSlice.prototype,
+  };
+
+  function parseBytes(data) {
+    if (!data) return [];
+    return data.replace(/[\[\]]/g, '').split('-')
+        .filter(b => b.length > 0).map(b => parseInt(b, 16));
+  }
 
   /**
    * Parses linux i2c trace events.
@@ -41,7 +65,7 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
   // Matches the i2c_read record
   const i2cReadRE = /i2c-(\d+) #(\d+) a=([\da-fA-F]+) f=([\da-fA-F]+) l=(\d+)/;
   // Matches the i2c_result record
-  const i2cResultRE = /i2c-(\d+) n=(\d+) ret=(\d+)/;
+  const i2cResultRE = /i2c-(\d+) n=(\d+) ret=(-?\d+)/;
 
   I2cParser.prototype = {
     __proto__: Parser.prototype,
@@ -66,6 +90,9 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
 
       thread.lastEntryTitle = 'i2c write';
       thread.lastEntryTs = ts;
+      thread.lastEntryI2c = beginI2cMessage(thread, adapterNumber,
+          messageNumber, address, flags, dataLength, 'write',
+          data);
       thread.lastEntryArgs = {
         'Message number': messageNumber,
         'Address': address,
@@ -93,6 +120,9 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
 
       thread.lastEntryTitle = 'i2c read';
       thread.lastEntryTs = ts;
+      thread.lastEntryI2c = beginI2cMessage(thread, adapterNumber,
+          messageNumber, address, flags, dataLength, 'read',
+          undefined);
       thread.lastEntryArgs = {
         'Message number': messageNumber,
         'Address': address,
@@ -120,6 +150,9 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
 
       thread.lastEntryTitle = 'i2c reply';
       thread.lastEntryTs = ts;
+      thread.lastEntryI2c = beginI2cMessage(thread, adapterNumber,
+          messageNumber, address, flags, dataLength, 'reply',
+          data);
       thread.lastEntryArgs = {
         'Message number': messageNumber,
         'Address': address,
@@ -149,21 +182,60 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
 
       pushLastSliceIfNeeded(thread, event[1], ts);
 
+      if (thread.i2cTransfer) {
+        thread.i2cTransfer.n = parseInt(numMessages);
+        thread.i2cTransfer.ret = parseInt(ret);
+        thread.i2cTransfer = undefined;
+      }
       thread.lastEntryTitle = undefined;
       thread.lastEntryTs = undefined;
       thread.lastEntryArgs = undefined;
+      thread.lastEntryI2c = undefined;
 
       return true;
     },
   };
 
+  // A message #0 that is not the reply of a read starts a new transfer, also
+  // when the i2c_result of the previous one is missing from the trace.
+  function beginI2cMessage(thread, adapter, msg, addr, flags, len, op, data) {
+    const msgNum = parseInt(msg);
+    let transfer = thread.i2cTransfer;
+
+    if (!transfer || (msgNum === 0 && op !== 'reply' &&
+                      transfer.msgs.length > 0)) {
+      thread.i2cTransferCount = (thread.i2cTransferCount || 0) + 1;
+      transfer = {
+        id: thread.i2cTransferCount,
+        adapter,
+        msgs: [],
+        n: undefined,
+        ret: undefined,
+      };
+      thread.i2cTransfer = transfer;
+    }
+    const i2c = {
+      adapter,
+      msg: msgNum,
+      addr: parseInt(addr, 16),
+      flags: parseInt(flags, 16),
+      len: parseInt(len),
+      op,
+      bytes: parseBytes(data),
+      transfer,
+    };
+    transfer.msgs.push(i2c);
+    return i2c;
+  }
+
   function pushLastSliceIfNeeded(thread, id, currentTs) {
     if (thread.lastEntryTs !== undefined) {
       const duration = currentTs - thread.lastEntryTs;
-      const slice = new tr.model.ThreadSlice(
+      const slice = new I2cSlice(
           '', thread.lastEntryTitle,
           ColorScheme.getColorIdForGeneralPurposeString(id),
-          thread.lastEntryTs, thread.lastEntryArgs, duration);
+          thread.lastEntryTs, thread.lastEntryArgs, duration,
+          thread.lastEntryI2c);
       thread.thread.sliceGroup.pushSlice(slice);
     }
   }
@@ -172,6 +244,7 @@ tr.exportTo('tr.e.importer.linux_perf', function() {
 
   return {
     I2cParser,
+    I2cSlice,
   };
 });
 </script>

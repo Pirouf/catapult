@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<!--
+Copyright (c) 2026 The Chromium Authors. All rights reserved.
+Use of this source code is governed by a BSD-style license that can be
+found in the LICENSE file.
+-->
+
+<link rel="import" href="/tracing/base/unit.html">
+<link rel="import"
+    href="/tracing/extras/importer/linux_perf/i2c_gmsl_decoder.html">
+<link rel="import" href="/tracing/model/event_set.html">
+<link rel="import" href="/tracing/ui/analysis/analysis_link.html">
+<link rel="import" href="/tracing/ui/analysis/analysis_sub_view.html">
+<link rel="import" href="/tracing/ui/base/tab_view.html">
+
+<!--
+@fileoverview Analysis of the selected i2c messages of the Maxim GMSL SerDes
+(MAX9296A, MAX96724, MAX9295, MAX96717): a transaction table with register
+names and decoded values, a per-device timeline, and the serializer address
+remaps of the trace with the deserializer writes that lead to them.
+-->
+<dom-module id='tr-ui-e-linux-perf-i2c-sub-view'>
+  <template>
+    <style>
+      :host {
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 auto;
+        min-height: 0;
+      }
+      #summary {
+        flex: 0 0 auto;
+        font-size: 11px;
+        padding: 2px 4px;
+        border-bottom: 1px solid #ccc;
+      }
+      #tabs {
+        flex: 1 1 auto;
+        min-height: 0;
+      }
+    </style>
+    <div id="summary"></div>
+    <tr-ui-b-tab-view id="tabs"></tr-ui-b-tab-view>
+  </template>
+</dom-module>
+
+<script>
+'use strict';
+
+tr.exportTo('tr.ui.e.linux_perf', function() {
+  const G = tr.e.importer.linux_perf.I2cGmsl;
+
+  const MAX_ROWS = 5000;
+
+  const OP_STYLE = {
+    write: {color: '#d84315', fontWeight: 'bold', fontStyle: 'normal',
+      label: 'W'},
+    read: {color: '#1565c0', fontWeight: 'normal', fontStyle: 'normal',
+      label: 'R'},
+    reply: {color: '#2e7d32', fontWeight: 'normal', fontStyle: 'italic',
+      label: 'R<'},
+  };
+
+  const ROLE_FONT = {
+    des: {fontFamily: 'monospace', fontWeight: 'bold', fontStyle: 'normal'},
+    ser: {fontFamily: 'monospace', fontWeight: 'normal', fontStyle: 'italic'},
+    other: {fontFamily: 'sans-serif', fontWeight: 'normal',
+      fontStyle: 'normal'},
+  };
+
+  const REMAP_BG = '#ffcdd2';
+  const LEAD_BG = '#fff3c4';
+  const NACK_COLOR = '#c62828';
+
+  function el(tag, style, text) {
+    const e = document.createElement(tag);
+    if (style) Object.assign(e.style, style);
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  // Distinct device colors, assigned in (adapter, address) order.
+  const DEVICE_PALETTE = [
+    [230, 81, 0], [21, 101, 192], [46, 125, 50], [106, 27, 154],
+    [0, 131, 143], [173, 20, 87], [130, 119, 23], [69, 90, 100],
+    [239, 108, 0], [57, 73, 171], [0, 105, 92], [121, 85, 72],
+  ];
+  const deviceColors = new WeakMap();
+
+  function deviceColor(dev) {
+    return deviceColors.get(dev) || {solid: '#999', tint: '#eee'};
+  }
+
+  function assignDeviceColors(analysis) {
+    const devices = [...analysis.devices.values()].sort((a, b) =>
+      (a.adapter - b.adapter) || (a.addr - b.addr));
+    devices.forEach((dev, i) => {
+      const [r, g, b] = DEVICE_PALETTE[i % DEVICE_PALETTE.length];
+      deviceColors.set(dev, {
+        solid: 'rgb(' + r + ',' + g + ',' + b + ')',
+        tint: 'rgba(' + r + ',' + g + ',' + b + ',0.18)',
+      });
+    });
+  }
+
+  function deviceName(dev) {
+    let name = 'i2c-' + dev.adapter + ' ' + G.formatAddr(dev.addr);
+    if (dev.chip) name += ' ' + dev.chip;
+    if (dev.physAddr !== undefined) {
+      name += ' (phys ' + G.formatAddr(dev.physAddr);
+      if (dev.muxAdapters) {
+        name += ' via ' + dev.muxAdapters.map(a => 'i2c-' + a).join('/');
+      }
+      name += ')';
+    }
+    if (dev.aliasOf) {
+      name += ' (ATR \u2192 i2c-' + dev.aliasOf.adapter + ' ' +
+          G.formatAddr(dev.aliasOf.addr) + ')';
+    }
+    return name;
+  }
+
+  function formatTs(ts) {
+    return tr.b.Unit.byName.timeStampInMs.format(ts);
+  }
+
+  function formatDur(d) {
+    return tr.b.Unit.byName.timeDurationInMs.format(d);
+  }
+
+  function remapText(remap) {
+    return 'i2c-' + remap.adapter + ' ' + G.formatAddr(remap.phys) + ' \u2192 ' +
+        G.formatAddr(remap.virt) + (remap.serChip ? ' ' + remap.serChip : '');
+  }
+
+  function link(slices, text) {
+    const a = document.createElement('tr-ui-a-analysis-link');
+    a.setSelectionAndContent(new tr.model.EventSet(slices), text);
+    return a;
+  }
+
+  function makeTab(label) {
+    const tab = el('div', {overflow: 'auto', flex: '1 1 auto'});
+    tab.tabLabel = label;
+    return tab;
+  }
+
+  function buildTransactions(slices, analysis) {
+    const tab = makeTab('Transactions');
+    const table = el('table', {borderCollapse: 'collapse', fontSize: '11px',
+      whiteSpace: 'nowrap'});
+    const head = el('tr', {position: 'sticky', top: '0',
+      background: '#eee'});
+    for (const h of ['Start', 'Dur', 'Xfer', 'Bus', 'Addr', 'Device', 'Op',
+      'Register', 'Register name', 'Data', 'Decoded', 'Ret', 'Remap']) {
+      head.appendChild(el('th', {textAlign: 'left', padding: '1px 6px',
+        borderBottom: '1px solid #999'}, h));
+    }
+    table.appendChild(head);
+
+    let lastTransfer;
+    let shade = false;
+    const rows = slices.slice(0, MAX_ROWS);
+    for (const slice of rows) {
+      const i2c = slice.i2c;
+      const info = analysis.bySlice.get(slice);
+      const dev = info.device;
+      const col = deviceColor(dev);
+      const font = ROLE_FONT[dev.role];
+      const op = OP_STYLE[i2c.op];
+      if (i2c.transfer !== lastTransfer) {
+        shade = !shade;
+        lastTransfer = i2c.transfer;
+      }
+      const ret = i2c.transfer.ret;
+      const nack = ret !== undefined && ret < 0;
+
+      let bg = shade ? '#f7f7f7' : '#ffffff';
+      if (info.leadsTo.length) bg = LEAD_BG;
+      if (info.remap) bg = REMAP_BG;
+      const tr_ = el('tr', {background: bg,
+        borderLeft: '4px solid ' + col.solid});
+      if (info.remap) tr_.style.fontWeight = 'bold';
+
+      const cells = [];
+      const startCell = el('td');
+      startCell.appendChild(link([slice], formatTs(slice.start)));
+      cells.push(startCell);
+      cells.push(el('td', {}, formatDur(slice.duration)));
+      cells.push(el('td', {}, '#' + i2c.transfer.id + '.' + i2c.msg));
+      cells.push(el('td', {}, 'i2c-' + i2c.adapter));
+      cells.push(el('td', Object.assign({background: col.tint}, font),
+          G.formatAddr(i2c.addr)));
+      cells.push(el('td', Object.assign({background: col.tint}, font),
+          dev.chip || ''));
+      cells.push(el('td', {color: op.color, fontWeight: op.fontWeight,
+        fontStyle: op.fontStyle}, i2c.op));
+      cells.push(el('td', {fontFamily: 'monospace'},
+          info.reg === undefined ? '' : G.formatReg(info.reg)));
+      cells.push(el('td', {}, info.regName || ''));
+      cells.push(el('td', {fontFamily: 'monospace', color: op.color},
+          info.reg === undefined ? G.formatBytes(i2c.bytes) :
+            G.formatBytes(info.values)));
+      cells.push(el('td', {}, info.decoded || ''));
+      cells.push(el('td', nack ? {color: NACK_COLOR, fontWeight: 'bold'} : {},
+          ret === undefined ? '' : (nack ? ret + ' NACK' : String(ret))));
+      let remapCell = '';
+      if (info.remap) {
+        remapCell = 'REMAP ' + remapText(info.remap);
+      } else if (info.leadsTo.length) {
+        remapCell = 'leads to ' + info.leadsTo.map(remapText).join(', ');
+      }
+      cells.push(el('td', info.remap ? {color: NACK_COLOR} : {}, remapCell));
+
+      for (const c of cells) {
+        c.style.padding = c.style.padding || '1px 6px';
+        tr_.appendChild(c);
+      }
+      table.appendChild(tr_);
+    }
+    tab.appendChild(table);
+    if (slices.length > MAX_ROWS) {
+      tab.appendChild(el('div', {padding: '4px', color: '#666'},
+          'Showing the first ' + MAX_ROWS + ' of ' + slices.length +
+          ' messages.'));
+    }
+    return tab;
+  }
+
+  function buildTimeline(slices, analysis, owner) {
+    const tab = makeTab('Timeline');
+    const LANE_H = 18;
+    const LABEL_W = 240;
+
+    const t0 = slices[0].start;
+    let t1 = t0;
+    for (const s of slices) t1 = Math.max(t1, s.end);
+    const span = Math.max(t1 - t0, 1e-6);
+    const pct = t => (100 * (t - t0) / span) + '%';
+
+    const byDevice = new Map();
+    for (const s of slices) {
+      const dev = analysis.bySlice.get(s).device;
+      if (!byDevice.has(dev)) byDevice.set(dev, []);
+      byDevice.get(dev).push(s);
+    }
+    const devices = [...byDevice.keys()].sort((a, b) =>
+      (a.adapter - b.adapter) || (a.addr - b.addr));
+
+    const grid = el('div', {display: 'grid',
+      gridTemplateColumns: LABEL_W + 'px 1fr', fontSize: '11px',
+      padding: '2px 8px 2px 2px'});
+    tab.appendChild(grid);
+
+    // Time axis.
+    grid.appendChild(el('div', {}, ''));
+    const axis = el('div', {position: 'relative', height: '14px',
+      borderBottom: '1px solid #999'});
+    const TICKS = 6;
+    for (let i = 0; i <= TICKS; i++) {
+      const t = t0 + span * i / TICKS;
+      const tick = el('div', {position: 'absolute', left: pct(t),
+        transform: i === TICKS ? 'translateX(-100%)' :
+          (i ? 'translateX(-50%)' : ''),
+        color: '#555', fontSize: '10px'}, formatTs(t));
+      axis.appendChild(tick);
+    }
+    grid.appendChild(axis);
+
+    for (const dev of devices) {
+      const col = deviceColor(dev);
+      const label = el('div', Object.assign({height: LANE_H + 'px',
+        lineHeight: LANE_H + 'px', overflow: 'hidden', textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap', borderLeft: '4px solid ' + col.solid,
+        background: col.tint, paddingLeft: '4px',
+        borderBottom: '1px solid #fff'}, ROLE_FONT[dev.role]),
+      deviceName(dev));
+      label.title = deviceName(dev) + ' [' + dev.role + ']';
+      grid.appendChild(label);
+
+      const lane = el('div', {position: 'relative', height: LANE_H + 'px',
+        borderBottom: '1px solid #eee'});
+      for (const s of byDevice.get(dev)) {
+        const info = analysis.bySlice.get(s);
+        const op = s.i2c.op;
+        const ret = s.i2c.transfer.ret;
+        const nack = ret !== undefined && ret < 0;
+        const style = {position: 'absolute', left: pct(s.start),
+          width: 'max(2px, ' + (100 * s.duration / span) + '%)',
+          boxSizing: 'border-box', cursor: 'pointer'};
+        if (op === 'write') {
+          Object.assign(style, {top: '2px', height: (LANE_H - 4) + 'px',
+            background: OP_STYLE.write.color});
+        } else if (op === 'read') {
+          Object.assign(style, {top: '2px', height: (LANE_H - 4) + 'px',
+            border: '1px solid ' + OP_STYLE.read.color});
+        } else {
+          Object.assign(style, {top: (LANE_H / 2) + 'px',
+            height: (LANE_H / 2 - 2) + 'px',
+            background: OP_STYLE.reply.color});
+        }
+        if (nack) style.outline = '2px solid ' + NACK_COLOR;
+        if (info.leadsTo.length) style.boxShadow = '0 0 0 2px #f9a825';
+        if (info.remap) {
+          Object.assign(style, {background: NACK_COLOR, top: '0',
+            height: LANE_H + 'px', width: 'max(4px, ' +
+              (100 * s.duration / span) + '%)'});
+        }
+        const box = el('div', style);
+        let tip = formatTs(s.start) + ' ' + op + ' ' + G.formatAddr(s.i2c.addr);
+        if (info.reg !== undefined) {
+          tip += ' ' + G.formatReg(info.reg) + ' ' + (info.regName || '');
+        }
+        const data = info.reg === undefined ? s.i2c.bytes : info.values;
+        if (data.length) tip += ' [' + G.formatBytes(data) + ']';
+        if (info.decoded) tip += ' ' + info.decoded;
+        if (nack) tip += ' NACK ret=' + ret;
+        if (info.remap) tip += '\nREMAP ' + remapText(info.remap);
+        for (const r of info.leadsTo) tip += '\nleads to ' + remapText(r);
+        box.title = tip;
+        box.addEventListener('click', e => {
+          e.stopPropagation();
+          owner.requestSelection_([s]);
+        });
+        lane.appendChild(box);
+      }
+      grid.appendChild(lane);
+    }
+
+    const legend = el('div', {fontSize: '11px', padding: '4px'});
+    legend.appendChild(el('span', {color: OP_STYLE.write.color,
+      fontWeight: 'bold'}, '\u25a0 write  '));
+    legend.appendChild(el('span', {color: OP_STYLE.read.color},
+        '\u25a1 read  '));
+    legend.appendChild(el('span', {color: OP_STYLE.reply.color,
+      fontStyle: 'italic'}, '\u2584 reply  '));
+    legend.appendChild(el('span', {color: NACK_COLOR, fontWeight: 'bold'},
+        '\u2588 address remap  '));
+    legend.appendChild(el('span', {color: '#f9a825'},
+        '\u25a2 link select leading to a remap  '));
+    legend.appendChild(el('span', {color: NACK_COLOR},
+        '\u25a1 NACK'));
+    tab.appendChild(legend);
+    return tab;
+  }
+
+  function buildRemaps(selectedSet, analysis) {
+    const tab = makeTab('Address remap');
+    if (!analysis.remaps.length) {
+      tab.appendChild(el('div', {padding: '6px', fontSize: '12px'},
+          'No serializer address remap in the trace: no REG0 (DEV_ADDR) ' +
+          'write to a physical serializer address (' +
+          [...G.SER_PHYS_ADDRS].map(G.formatAddr).join(', ') + '). ' +
+          'Record the trace across the deserializer driver probe.'));
+      return tab;
+    }
+    const table = el('table', {borderCollapse: 'collapse', fontSize: '11px'});
+    const head = el('tr', {background: '#eee'});
+    for (const h of ['Time', 'Remap', 'Serializer', 'Leading deserializer ' +
+      'writes', 'Verify at new address']) {
+      head.appendChild(el('th', {textAlign: 'left', padding: '2px 6px',
+        borderBottom: '1px solid #999'}, h));
+    }
+    table.appendChild(head);
+
+    for (const remap of analysis.remaps) {
+      const inSel = selectedSet.has(remap.slice);
+      const row = el('tr', {background: inSel ? REMAP_BG : '#fff',
+        verticalAlign: 'top', borderBottom: '1px solid #ddd'});
+      const tc = el('td', {padding: '2px 6px'});
+      tc.appendChild(link([remap.slice], formatTs(remap.ts)));
+      row.appendChild(tc);
+      const rc = el('td', {padding: '2px 6px', fontWeight: 'bold',
+        color: NACK_COLOR, fontFamily: 'monospace'});
+      rc.appendChild(link([remap.slice], 'i2c-' + remap.adapter + ' ' +
+          G.formatAddr(remap.phys) + ' \u2192 ' + G.formatAddr(remap.virt)));
+      row.appendChild(rc);
+      row.appendChild(el('td', {padding: '2px 6px', fontStyle: 'italic'},
+          remap.serChip || 'MAX9295/MAX96717'));
+
+      const lc = el('td', {padding: '2px 6px'});
+      if (!remap.leading.length) lc.textContent = '(none found)';
+      for (const s of remap.leading) {
+        const info = analysis.bySlice.get(s);
+        const line = el('div', Object.assign({
+          borderLeft: '4px solid ' + deviceColor(info.device).solid,
+          paddingLeft: '4px', background: LEAD_BG}, ROLE_FONT.des));
+        line.appendChild(link([s], formatTs(s.start)));
+        line.appendChild(document.createTextNode(' i2c-' + s.i2c.adapter +
+            ' ' + G.formatAddr(s.i2c.addr) + ' ' + (info.device.chip || '') +
+            ' ' + G.formatReg(info.reg) + ' ' + (info.regName || '') + ' = ' +
+            G.formatBytes(info.values) +
+            (info.decoded ? '  \u21d2 ' + info.decoded : '')));
+        lc.appendChild(line);
+      }
+      row.appendChild(lc);
+
+      const vc = el('td', {padding: '2px 6px'});
+      if (remap.verify) {
+        vc.appendChild(link([remap.verify.slice], remap.verify.text));
+      } else {
+        vc.appendChild(el('span', {color: NACK_COLOR},
+            'no successful access'));
+      }
+      row.appendChild(vc);
+      table.appendChild(row);
+    }
+    tab.appendChild(table);
+    return tab;
+  }
+
+  Polymer({
+    is: 'tr-ui-e-linux-perf-i2c-sub-view',
+    behaviors: [tr.ui.analysis.AnalysisSubView],
+
+    ready() {
+      this.selection_ = new tr.model.EventSet();
+      this.$.tabs.addEventListener('selected-tab-change',
+          e => e.stopPropagation());
+    },
+
+    get requiresTallView() {
+      return true;
+    },
+
+    get selection() {
+      return this.selection_;
+    },
+
+    set selection(selection) {
+      this.selection_ = selection;
+      this.updateContents_();
+    },
+
+    requestSelection_(slices) {
+      const event = new tr.model.RequestSelectionChangeEvent();
+      event.selection = new tr.model.EventSet(slices);
+      this.dispatchEvent(event);
+    },
+
+    updateContents_() {
+      const slices = [...this.selection_].filter(s => s.i2c)
+          .sort((a, b) => a.start - b.start);
+      if (!slices.length) {
+        this.$.summary.textContent = 'No i2c message selected.';
+        this.$.tabs.resetSubViews([]);
+        return;
+      }
+      const analysis = G.analyzeForSlice(slices[0]);
+      if (!analysis) {
+        this.$.summary.textContent = 'The i2c messages have no model.';
+        this.$.tabs.resetSubViews([]);
+        return;
+      }
+      if (!deviceColors.has(analysis.devices.values().next().value)) {
+        assignDeviceColors(analysis);
+      }
+
+      const transfers = new Set(slices.map(s => s.i2c.transfer));
+      const devices = new Set(slices.map(s => analysis.bySlice.get(s).device));
+      let nacks = 0;
+      for (const t of transfers) if (t.ret !== undefined && t.ret < 0) nacks++;
+      const selectedSet = new Set(slices);
+      const selectedRemaps = analysis.remaps.filter(
+          r => selectedSet.has(r.slice)).length;
+
+      const summary = this.$.summary;
+      summary.textContent = '';
+      summary.appendChild(document.createTextNode(slices.length +
+          ' messages, ' + transfers.size + ' transfers, ' + nacks +
+          ' NACK, ' + selectedRemaps + '/' + analysis.remaps.length +
+          ' address remaps.  '));
+      for (const dev of [...devices].sort((a, b) =>
+        (a.adapter - b.adapter) || (a.addr - b.addr))) {
+        const col = deviceColor(dev);
+        summary.appendChild(el('span', Object.assign({
+          borderLeft: '8px solid ' + col.solid, background: col.tint,
+          padding: '0 4px', marginRight: '4px'}, ROLE_FONT[dev.role]),
+        deviceName(dev)));
+      }
+
+      this.$.tabs.resetSubViews([
+        buildTransactions(slices, analysis),
+        buildTimeline(slices, analysis, this),
+        buildRemaps(selectedSet, analysis),
+      ]);
+    },
+  });
+
+  tr.ui.analysis.AnalysisSubView.registerExtraView(
+      'tr-ui-e-linux-perf-i2c-sub-view', {
+        title: 'I2C GMSL',
+        filter: e => e instanceof tr.e.importer.linux_perf.I2cSlice,
+      });
+
+  return {};
+});
+</script>

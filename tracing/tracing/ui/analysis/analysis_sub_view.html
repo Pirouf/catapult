@@ -252,6 +252,34 @@ tr.exportTo('tr.ui.analysis', function() {
     return eventsByLowestTypeInfo;
   };
 
+  // Extra views are added next to the per-type views for the selected events
+  // that pass their filter, whatever the rest of the selection is.
+  const extraViews = [];
+
+  AnalysisSubView.registerExtraView = function(tagName, options) {
+    if (options.title === undefined) {
+      throw new Error('missing field: title');
+    }
+    if (options.filter === undefined) {
+      throw new Error('missing field: filter');
+    }
+    extraViews.push({tagName, title: options.title, filter: options.filter});
+  };
+
+  /**
+   * Returns [{tagName, title, events}] for the extra views that match at
+   * least one of the selected events.
+   */
+  AnalysisSubView.getExtraViewsForSelection = function(selection) {
+    const result = [];
+    for (const view of extraViews) {
+      const events = selection.filter(view.filter);
+      if (events.length === 0) continue;
+      result.push({tagName: view.tagName, title: view.title, events});
+    }
+    return result;
+  };
+
   return {
     AnalysisSubView,
     AnalysisSubViewTypeInfo,
