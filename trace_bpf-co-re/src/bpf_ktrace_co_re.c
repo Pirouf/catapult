@@ -20,7 +20,7 @@
 	fprintf(stderr, "%s:%d - " fmt, __FILE__, __LINE__, ##__VA_ARGS__)
 
 #define DEBUGFS "/sys/kernel/debug/tracing/"
-#define MAX_LINK 50
+#define MAX_LINK 64
 #define SAMPLE_PERIOD  0x7fffffffffffffffULL
 
 struct perf_event_attr attr_cycles = {

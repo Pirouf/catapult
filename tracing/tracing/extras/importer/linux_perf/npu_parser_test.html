@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<!--
+Copyright (c) 2026 The Chromium Authors. All rights reserved.
+Use of this source code is governed by a BSD-style license that can be
+found in the LICENSE file.
+-->
+
+<link rel="import" href="/tracing/core/test_utils.html">
+<link rel="import" href="/tracing/extras/importer/linux_perf/ftrace_importer.html">
+
+<script>
+'use strict';
+
+tr.b.unittest.testSuite(function() {
+  function line(task, ts, event, details) {
+    return '  ' + task + ' [001] ..... ' + ts + ': ' + event + ': ' + details;
+  }
+
+  function threadsByName(m) {
+    const threads = {};
+    for (const t of m.getAllThreads()) threads[t.name] = t;
+    return threads;
+  }
+
+  function counterValues(m, name) {
+    const ctr = m.kernel.counters['null.' + name] ||
+        Object.values(m.kernel.counters).find(c => c.name === name);
+    if (!ctr) return undefined;
+    return ctr.series[0].samples.map(s => s.value);
+  }
+
+  test('npuImport', function() {
+    const lines = [
+      '# tracer: nop',
+      line('ipu7-isys-123', '100.000000', 'bpf_trace_printk',
+          'ipu7_isys_frame_ready: stream=0 sequence=24'),
+      line('infer-1234', '100.002000', 'pm', 'runtime resume'),
+      line('infer-1234', '100.004000', 'pm', 'runtime resume done'),
+      line('infer-1234', '100.005000', 'job',
+          'create context:1 engine:0 job:7'),
+      line('infer-1234', '100.005100', 'jsm',
+          '[tx] type:VPU_JSM_MSG_REGISTER_DB, status:0x0, id:0x3, ' +
+          'result:0x0'),
+      line('infer-1234', '100.005300', 'jsm',
+          '[rx] type:VPU_JSM_MSG_REGISTER_DB_DONE, status:0x0, id:0x3, ' +
+          'result:0x0'),
+      line('infer-1234', '100.006000', 'job',
+          'submit context:1 engine:0 job:7'),
+      line('irq/npu-99', '100.016000', 'bpf_trace_printk',
+          'npu_job_status: job_id=7 status=0x0 engine=0 result=0x0 ' +
+          'irq_to_done_us=25'),
+      line('irq/npu-99', '100.016010', 'job',
+          'done context:1 engine:0 job:7'),
+      line('infer-1234', '100.020000', 'job',
+          'create context:1 engine:0 job:8'),
+      line('infer-1234', '100.020500', 'job',
+          'submit context:1 engine:0 job:8'),
+      line('irq/npu-99', '100.021000', 'bpf_trace_printk',
+          'npu_job_status: job_id=8 status=0x2 engine=0 result=0x0 ' +
+          'irq_to_done_us=0'),
+      line('irq/npu-99', '100.021010', 'job',
+          'done context:1 engine:0 job:8'),
+    ];
+    const m = tr.c.TestUtils.newModelWithEvents([lines.join('\n')], {
+      shiftWorldToZero: false
+    });
+    assert.isFalse(m.hasImportWarnings);
+
+    const threads = threadsByName(m);
+    const ctx = threads['npu ctx1'];
+    assert.isDefined(ctx);
+    const jobs = ctx.asyncSliceGroup.slices;
+    assert.lengthOf(jobs, 2);
+
+    const j7 = jobs[0];
+    assert.strictEqual(j7.title, 'npu_infer compute');
+    assert.strictEqual(j7.args.job_id, 7);
+    assert.strictEqual(j7.args.status, 'SUCCESS');
+    assert.strictEqual(j7.args.cam_sequence, 24);
+    assert.closeTo(j7.args.infer_us, 10010, 1e-3);
+    assert.closeTo(j7.args.cam_to_npu_done_us, 16010, 1e-3);
+    assert.closeTo(j7.start, 100000, 1e-6);
+    assert.deepEqual(j7.subSlices.map(s => s.title),
+        ['cam_to_npu', 'prepare', 'infer']);
+
+    const j8 = jobs[1];
+    assert.strictEqual(j8.args.status, 'PROCESSING_ERR');
+    assert.strictEqual(j8.args.cam_sequence, 24);
+    assert.lengthOf(m.alerts, 1);
+
+    const pm = threads['npu pm'].sliceGroup.slices;
+    assert.lengthOf(pm, 1);
+    assert.strictEqual(pm[0].title, 'runtime resume');
+    assert.closeTo(pm[0].duration, 2, 1e-6);
+
+    const jsm = threads['npu jsm'].asyncSliceGroup.slices;
+    assert.lengthOf(jsm, 1);
+    assert.strictEqual(jsm[0].title, 'REGISTER_DB');
+    assert.closeTo(jsm[0].args.rtt_us, 200, 1e-3);
+
+    assert.deepEqual(counterValues(m, 'npu_jobs_in_flight'), [1, 0, 1, 0]);
+    assert.deepEqual(counterValues(m, 'npu_irq_to_done/us'), [25]);
+    assert.lengthOf(counterValues(m, 'cam_to_npu_submit/us'), 2);
+  });
+});
+</script>

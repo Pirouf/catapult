@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<!--
+Copyright (c) 2026 The Chromium Authors. All rights reserved.
+Use of this source code is governed by a BSD-style license that can be
+found in the LICENSE file.
+-->
+
+<link rel="import" href="/tracing/extras/importer/linux_perf/parser.html">
+
+<script>
+'use strict';
+
+/**
+ * @fileoverview Parses Intel NPU (intel_vpu, drivers/accel/ivpu) events
+ * (/sys/kernel/tracing/events/vpu) in the Linux event trace format, plus the
+ * records of the npu / ipu7-isys-npu bpf tracers:
+ *   vpu:job   "<create|submit|done> context:%d engine:%d job:%d"
+ *   vpu:pm    "<[runtime ]suspend|resume>[ done]"
+ *   vpu:jsm   "<[tx]|[rx]> type:%s, status:%#x, id:%#x, result:%#x"
+ *   bpf_trace_printk: npu_job_status: job_id=%u status=%#x engine=%u
+ *                     result=%#x irq_to_done_us=%llu
+ *   bpf_trace_printk: ipu7_isys_frame_ready: stream=%u sequence=%u
+ */
+tr.exportTo('tr.e.importer.linux_perf', function() {
+  const ColorScheme = tr.b.ColorScheme;
+  const Parser = tr.e.importer.linux_perf.Parser;
+
+  // enum vpu_engine
+  const ENGINES = ['compute', 'copy'];
+
+  // VPU_JSM_STATUS_* (vpu_jsm_api.h) and DRM_IVPU_JOB_STATUS_ABORTED
+  const JOB_STATUS = {
+    0x0: 'SUCCESS',
+    0x1: 'PARSING_ERR',
+    0x2: 'PROCESSING_ERR',
+    0x3: 'PREEMPTED',
+    0x4: 'ABORTED',
+    0x5: 'USER_CTX_VIOL_ERR',
+    0x6: 'GLOBAL_CTX_VIOL_ERR',
+    0x7: 'MVNCI_WRONG_INPUT_FORMAT',
+    0x8: 'MVNCI_UNSUPPORTED_NETWORK_ELEMENT',
+    0x9: 'MVNCI_INVALID_HANDLE',
+    0xA: 'MVNCI_OUT_OF_RESOURCES',
+    0xB: 'MVNCI_NOT_IMPLEMENTED',
+    0xC: 'MVNCI_INTERNAL_ERROR',
+    0xD: 'PREEMPTED_MID_INFERENCE',
+    0xE: 'MVNCI_CONTEXT_VIOLATION_HW',
+    0x100: 'ABORTED',
+  };
+
+  // A camera frame older than this is not attributed to an NPU job.
+  const MAX_CAM_TO_NPU_MS = 1000;
+
+  function parseKeyValues(details) {
+    const args = {};
+    const re = /([A-Za-z_]\w*)=(\S+)/g;
+    let m;
+    while ((m = re.exec(details)) !== null) {
+      const v = m[2];
+      if (/^-?\d+$/.test(v)) {
+        args[m[1]] = parseInt(v, 10);
+      } else if (/^0x[0-9a-fA-F]+$/.test(v)) {
+        args[m[1]] = parseInt(v, 16);
+      } else {
+        args[m[1]] = v;
+      }
+    }
+    return args;
+  }
+
+  function hex(v) {
+    return '0x' + v.toString(16);
+  }
+
+  function statusName(status) {
+    return JOB_STATUS[status] !== undefined ? JOB_STATUS[status] :
+        hex(status);
+  }
+
+  function round3(v) {
+    return Math.round(v * 1000) / 1000;
+  }
+
+  /**
+   * Parses linux intel_vpu (NPU) trace events.
+   * @constructor
+   */
+  function NpuParser(importer) {
+    Parser.call(this, importer);
+    this.model_ = importer.model_;
+
+    // job_id -> {ctx, engine, pid, create, submit, cam}
+    this.jobs_ = {};
+    // job_id -> last npu_job_status record
+    this.jobStatus_ = {};
+    this.inFlight_ = 0;
+    // request_id -> {ts, type} of the pending [tx] jsm message
+    this.jsmTx_ = {};
+    // last camera frame ready {ts, stream, sequence}
+    this.lastFrame_ = undefined;
+
+    const reg = (name, handler) =>
+      importer.registerEventHandler(name, handler.bind(this));
+
+    reg('job', NpuParser.prototype.jobEvent);
+    reg('pm', NpuParser.prototype.pmEvent);
+    reg('jsm', NpuParser.prototype.jsmEvent);
+    reg('bpf_trace_printk:npu_job_status',
+        NpuParser.prototype.jobStatusEvent);
+    reg('bpf_trace_printk:ipu7_isys_frame_ready',
+        NpuParser.prototype.frameReadyEvent);
+  }
+
+  NpuParser.prototype = {
+    __proto__: Parser.prototype,
+
+    npuInstantSlice(threadName, ts, title, args) {
+      const kthread = this.importer.getOrCreatePseudoThread(threadName);
+      const slice = new tr.model.ThreadSlice('npu', title,
+          ColorScheme.getColorIdForGeneralPurposeString(title),
+          ts, args, 0);
+      kthread.thread.sliceGroup.pushSlice(slice);
+    },
+
+    // Pushes an async slice made of consecutive [name, start, end] stages.
+    npuAsyncSlice(threadName, title, stages, args) {
+      stages = stages.filter(s => s[1] !== undefined && s[2] !== undefined &&
+          s[2] >= s[1]);
+      if (stages.length === 0) return undefined;
+      const thread = this.importer.getOrCreatePseudoThread(threadName).thread;
+      const start = stages[0][1];
+      const end = stages[stages.length - 1][2];
+      const ctor = tr.model.AsyncSlice.subTypes.getConstructor('npu', title);
+      const slice = new ctor('npu', title,
+          ColorScheme.getColorIdForGeneralPurposeString(title),
+          start, args, end - start, true);
+      slice.startThread = thread;
+      slice.endThread = thread;
+      for (const [name, s, e] of stages) {
+        const sub = new tr.model.AsyncSlice('npu', name,
+            ColorScheme.getColorIdForGeneralPurposeString('npu_' + name),
+            s, args, e - s);
+        sub.startThread = thread;
+        sub.endThread = thread;
+        slice.subSlices.push(sub);
+      }
+      thread.asyncSliceGroup.push(slice);
+      return slice;
+    },
+
+    counterSample(name, ts, value) {
+      const ctr = this.model_.kernel.getOrCreateCounter(null, name);
+      if (ctr.numSeries === 0) {
+        ctr.addSeries(new tr.model.CounterSeries('value',
+            ColorScheme.getColorIdForGeneralPurposeString(name)));
+      }
+      ctr.series[0].addCounterSample(ts, value);
+    },
+
+    alert(ts, title, args) {
+      this.model_.alerts.push(new tr.model.Alert(
+          new tr.model.EventInfo('NPU ' + title, ''), ts, [], args));
+    },
+
+    getOrCreateJob(jobId, ctx, engine, pid) {
+      let job = this.jobs_[jobId];
+      if (!job) {
+        job = this.jobs_[jobId] = {ctx, engine, pid};
+      }
+      return job;
+    },
+
+    /**
+     * vpu:job, the job life cycle: create (submit ioctl), submit (doorbell
+     * rung) and done (JOB_DONE received or job aborted).
+     */
+    jobEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /^(\w+) context:(\d+) engine:(\d+) job:(\d+)/.exec(
+          eventBase.details);
+      if (!m) return false;
+      const event = m[1];
+      const ctx = parseInt(m[2]);
+      const engine = parseInt(m[3]);
+      const jobId = parseInt(m[4]);
+
+      switch (event) {
+        case 'create': {
+          const job = this.jobs_[jobId] = {ctx, engine, pid, create: ts};
+          const f = this.lastFrame_;
+          if (f && f.ts <= ts && ts - f.ts <= MAX_CAM_TO_NPU_MS) {
+            job.cam = f;
+          }
+          return true;
+        }
+        case 'submit': {
+          const job = this.getOrCreateJob(jobId, ctx, engine, pid);
+          job.submit = ts;
+          this.inFlight_++;
+          this.counterSample('npu_jobs_in_flight', ts, this.inFlight_);
+          if (job.cam) {
+            this.counterSample('cam_to_npu_submit/us', ts,
+                round3((ts - job.cam.ts) * 1000));
+          }
+          return true;
+        }
+        case 'done':
+          this.jobDone(jobId, ctx, engine, ts);
+          return true;
+        default:
+          this.npuInstantSlice('npu ctx' + ctx, ts, event,
+              {ctx, engine: ENGINES[engine] || engine, job_id: jobId});
+          return true;
+      }
+    },
+
+    jobDone(jobId, ctx, engine, ts) {
+      const job = this.jobs_[jobId];
+      delete this.jobs_[jobId];
+      const st = this.jobStatus_[jobId];
+      delete this.jobStatus_[jobId];
+
+      const args = {
+        ctx,
+        engine: ENGINES[engine] !== undefined ? ENGINES[engine] : engine,
+        job_id: jobId,
+      };
+      if (job && job.pid !== undefined) args.pid = job.pid;
+
+      if (job && job.submit !== undefined) {
+        this.inFlight_ = Math.max(0, this.inFlight_ - 1);
+        this.counterSample('npu_jobs_in_flight', ts, this.inFlight_);
+        args.infer_us = round3((ts - job.submit) * 1000);
+        this.counterSample('npu_infer_latency/us', ts, args.infer_us);
+      }
+      if (job && job.create !== undefined && job.submit !== undefined) {
+        args.prepare_us = round3((job.submit - job.create) * 1000);
+      }
+      if (st) {
+        args.status = statusName(st.status);
+        if (st.result) args.ipc_result = hex(st.result);
+        if (st.irq_to_done_us !== undefined && st.irq_to_done_us > 0) {
+          args.irq_to_done_us = st.irq_to_done_us;
+          this.counterSample('npu_irq_to_done/us', st.ts,
+              st.irq_to_done_us);
+        }
+      } else if (!job || job.submit === undefined) {
+        // done without submit: aborted while queued
+        args.status = 'ABORTED';
+      }
+      if (job && job.cam) {
+        args.cam_stream = job.cam.stream;
+        args.cam_sequence = job.cam.sequence;
+        args.cam_to_npu_done_us = round3((ts - job.cam.ts) * 1000);
+        this.counterSample('cam_to_npu_done/us', ts,
+            args.cam_to_npu_done_us);
+      }
+
+      const stages = [];
+      if (job) {
+        const camStart = job.cam ? job.cam.ts : undefined;
+        stages.push(['cam_to_npu', camStart,
+          job.create !== undefined ? job.create : job.submit]);
+        stages.push(['prepare', job.create, job.submit]);
+        stages.push(['infer', job.submit, ts]);
+      }
+      const title = 'npu_infer ' + args.engine;
+      if (!this.npuAsyncSlice('npu ctx' + ctx, title, stages, args)) {
+        this.npuInstantSlice('npu ctx' + ctx, ts, 'done', args);
+      }
+
+      if (args.status !== undefined && args.status !== 'SUCCESS') {
+        this.alert(ts, 'job ' + jobId + ' ' + args.status, args);
+      }
+    },
+
+    /**
+     * bpf npu tracer: JOB_DONE status, before the vpu:job done event.
+     */
+    jobStatusEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const a = parseKeyValues(eventBase.details);
+      if (a.job_id === undefined) return false;
+      this.jobStatus_[a.job_id] = {
+        ts, status: a.status || 0, result: a.result || 0,
+        irq_to_done_us: a.irq_to_done_us,
+      };
+      if (a.result) {
+        this.alert(ts, 'IPC error', {job_id: a.job_id, result: hex(a.result)});
+      }
+      return true;
+    },
+
+    /**
+     * bpf ipu7-isys-npu tracer: ISYS camera frame written to memory.
+     */
+    frameReadyEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const a = parseKeyValues(eventBase.details);
+      if (a.sequence === undefined) return false;
+      this.lastFrame_ = {ts, stream: a.stream, sequence: a.sequence};
+      return true;
+    },
+
+    /**
+     * vpu:pm, "<name>" begins and "<name> done" ends a power state change.
+     */
+    pmEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /^(.*?)( done)?\s*$/.exec(eventBase.details);
+      if (!m || !m[1]) return false;
+      const thread = this.importer.getOrCreatePseudoThread('npu pm').thread;
+      const title = m[1];
+      if (!m[2]) {
+        thread.sliceGroup.beginSlice('npu', title, ts, {pid},
+            undefined, undefined,
+            ColorScheme.getColorIdForGeneralPurposeString('npu_' + title));
+        return true;
+      }
+      const open = thread.sliceGroup.mostRecentlyOpenedPartialSlice;
+      if (open && open.title === title) {
+        thread.sliceGroup.endSlice(ts);
+      } else {
+        this.npuInstantSlice('npu pm', ts, eventBase.details, {pid});
+      }
+      return true;
+    },
+
+    /**
+     * vpu:jsm, firmware IPC messages; a [tx] request and its synchronous
+     * [rx] reply share the request id.
+     */
+    jsmEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /^\[(tx|rx)\] type:(\S+), status:(\S+), id:(\S+), result:(\S+)/ // @suppress longLineCheck
+          .exec(eventBase.details);
+      if (!m) return false;
+      const dir = m[1];
+      const type = m[2].replace(/^VPU_JSM_MSG_/, '');
+      const status = parseInt(m[3]);
+      const id = parseInt(m[4]);
+      const result = parseInt(m[5]);
+      const args = {type, status: hex(status), id: hex(id),
+        result: hex(result)};
+
+      if (dir === 'tx') {
+        this.jsmTx_[id] = {ts, type};
+        return true;
+      }
+      const tx = this.jsmTx_[id];
+      delete this.jsmTx_[id];
+      if (tx) {
+        args.request = tx.type;
+        args.rtt_us = round3((ts - tx.ts) * 1000);
+        this.npuAsyncSlice('npu jsm', tx.type, [[type, tx.ts, ts]], args);
+      } else {
+        this.npuInstantSlice('npu jsm', ts, type, args);
+      }
+      if (result) this.alert(ts, 'JSM ' + type + ' error', args);
+      return true;
+    },
+  };
+
+  Parser.register(NpuParser);
+
+  return {
+    NpuParser,
+  };
+});
+</script>

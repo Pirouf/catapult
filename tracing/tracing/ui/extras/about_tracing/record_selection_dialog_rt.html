@@ -822,6 +822,7 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
   const i2cRE = new RegExp('i2c\/.*');
   const v4l2RE = new RegExp('v4l2\/.*');
   const bpfRE = new RegExp('bpf_trace\/.*');
+  const vpuRE = new RegExp('vpu\/(job|pm|jsm)');
     
   const DEFAULT_PRESETS = [
     {title: 'Linux Preempt/RT Kernel',
@@ -936,6 +937,29 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
         'buffer_size_kb!100000',
         'pti_tracer!onetrace',
         'pti_mode!api+device',
+      ],
+      functionFilter: [
+      ]},
+    {title: 'Linux NPU infer',
+      categoryFilter: [
+        vpuRE,
+        bpfRE,
+        dmaFenceRE,
+        rpmRE,
+        allSchedRE,
+        allIrqHandlerREwithNmi,
+        allWorkerqRE,
+        allCpuREwithIdleFreq
+      ],
+      modeFilter: 'record-until-full',
+      optionFilter: [
+        'record-tgid!1',
+        'trace_clock!global',
+        'current_tracer!nop',
+        'bpf_tracer!npu',
+        'buffer_size_kb!100000',
+        'pti_tracer!zetrace',
+        'pti_mode!api',
       ],
       functionFilter: [
       ]},
