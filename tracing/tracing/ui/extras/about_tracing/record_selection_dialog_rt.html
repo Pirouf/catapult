@@ -918,48 +918,36 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
       functionFilter: [
       ]
     },
-    {title: 'Linux DRM/GPU Rendering',
+    {title: 'Linux GPU OpenCL/lze',
       categoryFilter: [
         i915OrXeRE,
         drmRE,
-        dmaFenceRE,
-        allSchedRE,
-        allClkRE,
-        allIrqHandlerREwithNmi,
-        allWorkerqRE,
-        allCpuREwithIdleFreq
+        bpfRE,
       ],
       modeFilter: 'record-until-full',
       optionFilter: [
         'record-tgid!1',
         'trace_clock!global',
         'current_tracer!nop',
+        'bpf_tracer!xpu-api',
         'buffer_size_kb!100000',
-        'pti_tracer!onetrace',
-        'pti_mode!api+device',
+        'pti_tracer!nop',
       ],
       functionFilter: [
       ]},
-    {title: 'Linux NPU infer',
+    {title: 'Linux NPU Lze',
       categoryFilter: [
         vpuRE,
         bpfRE,
-        dmaFenceRE,
-        rpmRE,
-        allSchedRE,
-        allIrqHandlerREwithNmi,
-        allWorkerqRE,
-        allCpuREwithIdleFreq
       ],
       modeFilter: 'record-until-full',
       optionFilter: [
         'record-tgid!1',
         'trace_clock!global',
         'current_tracer!nop',
-        'bpf_tracer!npu',
+        'bpf_tracer!npu-xpu-api',
         'buffer_size_kb!100000',
-        'pti_tracer!zetrace',
-        'pti_mode!api',
+        'pti_tracer!nop',
       ],
       functionFilter: [
       ]},

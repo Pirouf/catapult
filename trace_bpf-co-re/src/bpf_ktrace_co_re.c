@@ -20,7 +20,7 @@
 	fprintf(stderr, "%s:%d - " fmt, __FILE__, __LINE__, ##__VA_ARGS__)
 
 #define DEBUGFS "/sys/kernel/debug/tracing/"
-#define MAX_LINK 64
+#define MAX_LINK 160
 #define SAMPLE_PERIOD  0x7fffffffffffffffULL
 
 struct perf_event_attr attr_cycles = {
@@ -178,7 +178,7 @@ int main(int argc, char **argv)
 	}
 
 	if (!bpf_co_re_drv[0]) {
-	  fprintf(stderr, "Usage: %s [-i <ifnet name>] | [-k <ipu6-isys | ipu6-isys-psys | ipu7-isys | ipu7-isys-psys | ipu6-d4xx | igc-poll>] [-d]\n",
+	  fprintf(stderr, "Usage: %s [-i <ifnet name>] | [-k <ipu6-isys | ipu6-isys-psys | ipu7-isys | ipu7-isys-psys | ipu6-d4xx | igc-poll | npu | ipu7-isys-npu | xpu-api | npu-xpu-api>] [-d]\n",
 		  argv[0]);
 	  return EXIT_FAILURE;
 	}
@@ -231,12 +231,17 @@ int main(int argc, char **argv)
 		printf("\n# added on CPU %d\n", 0);
 		ioctl(pmu_fd, PERF_EVENT_IOC_ENABLE, 0);
 	}
+	j = 0;
 	bpf_object__for_each_program(prog, obj) {
 #ifdef HAVE_LIBBPF0
 	  title = bpf_program__title(prog, false);
 #else
 	  title = bpf_program__section_name(prog);
 #endif
+	  if (j >= MAX_LINK) {
+	    printf("\n# %s skipped, more than %d programs",title, MAX_LINK);
+	    continue;
+	  }
 	  links[j] = bpf_program__attach(prog);
 	  if (libbpf_get_error(links[j])) {
 	    printf("\n# %s uavailable",title);
