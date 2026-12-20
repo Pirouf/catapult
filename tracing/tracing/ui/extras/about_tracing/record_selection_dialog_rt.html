@@ -811,7 +811,9 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
   const powerREwithWakeup = new RegExp('power\/(pm|wakeup)_.*');
   const rpmRE = new RegExp('rpm\/.*');
   const dmaFenceRE = new RegExp('dma_fence\/.*');
-  const i915RE = new RegExp('i915\/.*');
+  // i915 or xe: a preset is disabled when one of its filters has no match.
+  const i915OrXeRE = new RegExp('^(i915\/.*|xe\/xe_' +
+      '(?!reg_rw|pm_runtime_get|pm_runtime_put|hw_fence_try_signal).*)');
   const drmRE = new RegExp('drm\/.*');
   const ext4FsRE = new RegExp('ext4\/.*');
   const blockDevRE = new RegExp('block\/.*');
@@ -915,9 +917,9 @@ tr.exportTo('tr.ui.e.about_tracing', function() {
       functionFilter: [
       ]
     },
-    {title: 'Linux UI Rendering',
+    {title: 'Linux DRM/GPU Rendering',
       categoryFilter: [
-        i915RE,
+        i915OrXeRE,
         drmRE,
         dmaFenceRE,
         allSchedRE,

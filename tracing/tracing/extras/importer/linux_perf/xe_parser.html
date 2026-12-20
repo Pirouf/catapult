@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<!--
+Copyright (c) 2026 The Chromium Authors. All rights reserved.
+Use of this source code is governed by a BSD-style license that can be
+found in the LICENSE file.
+-->
+
+<link rel="import" href="/tracing/extras/importer/linux_perf/parser.html">
+
+<script>
+'use strict';
+
+/**
+ * @fileoverview Parses Intel Xe DRM driver events
+ * (/sys/kernel/tracing/events/xe) in the Linux event trace format.
+ *
+ * Formats follow drivers/gpu/drm/xe/xe_trace*.h (v6.18 and v7.0).
+ */
+tr.exportTo('tr.e.importer.linux_perf', function() {
+  const ColorScheme = tr.b.ColorScheme;
+  const Parser = tr.e.importer.linux_perf.Parser;
+
+  // enum xe_engine_class
+  const ENGINE_CLASS = ['rcs', 'vcs', 'vecs', 'bcs', 'other', 'ccs'];
+
+  // drivers/gpu/drm/xe/abi/guc_actions_abi.h
+  const GUC_ACTIONS = {
+    0x0000: 'DEFAULT',
+    0x0002: 'REQUEST_PREEMPTION',
+    0x0003: 'REQUEST_ENGINE_RESET',
+    0x0010: 'ALLOCATE_DOORBELL',
+    0x0020: 'DEALLOCATE_DOORBELL',
+    0x0030: 'LOG_BUFFER_FILE_FLUSH_COMPLETE',
+    0x0040: 'UK_LOG_ENABLE_LOGGING',
+    0x0302: 'FORCE_LOG_BUFFER_FLUSH',
+    0x0501: 'ENTER_S_STATE',
+    0x0502: 'EXIT_S_STATE',
+    0x0506: 'GLOBAL_SCHED_POLICY_CHANGE',
+    0x0508: 'HOST2GUC_SELF_CFG',
+    0x0509: 'UPDATE_SCHEDULING_POLICIES_KLV',
+    0x1000: 'SCHED_CONTEXT',
+    0x1001: 'SCHED_CONTEXT_MODE_SET',
+    0x1002: 'SCHED_CONTEXT_MODE_DONE',
+    0x1003: 'SCHED_ENGINE_MODE_SET',
+    0x1004: 'SCHED_ENGINE_MODE_DONE',
+    0x1005: 'SET_CONTEXT_PRIORITY',
+    0x1006: 'SET_CONTEXT_EXECUTION_QUANTUM',
+    0x1007: 'SET_CONTEXT_PREEMPTION_TIMEOUT',
+    0x1008: 'CONTEXT_RESET_NOTIFICATION',
+    0x1009: 'ENGINE_FAILURE_NOTIFICATION',
+    0x100B: 'HOST2GUC_UPDATE_CONTEXT_POLICIES',
+    0x4000: 'AUTHENTICATE_HUC',
+    0x4100: 'GET_HWCONFIG',
+    0x4502: 'REGISTER_CONTEXT',
+    0x4503: 'DEREGISTER_CONTEXT',
+    0x4505: 'REGISTER_COMMAND_TRANSPORT_BUFFER',
+    0x4506: 'DEREGISTER_COMMAND_TRANSPORT_BUFFER',
+    0x4507: 'REGISTER_G2G',
+    0x4508: 'DEREGISTER_G2G',
+    0x4509: 'HOST2GUC_CONTROL_CTB',
+    0x4600: 'DEREGISTER_CONTEXT_DONE',
+    0x4601: 'REGISTER_CONTEXT_MULTI_LRC',
+    0x4602: 'REGISTER_CONTEXT_MULTI_QUEUE',
+    0x4603: 'MULTI_QUEUE_CONTEXT_CGP_SYNC',
+    0x4604: 'NOTIFY_MULTI_QUEUE_CONTEXT_CGP_SYNC_DONE',
+    0x4605: 'NOTIFY_MULTI_QUEUE_CGP_CONTEXT_ERROR',
+    0x5507: 'CLIENT_SOFT_RESET',
+    0x550A: 'SET_ENG_UTIL_BUFF',
+    0x550C: 'SET_DEVICE_ENGINE_ACTIVITY_BUFFER',
+    0x550D: 'SET_FUNCTION_ENGINE_ACTIVITY_BUFFER',
+    0x550E: 'OPT_IN_FEATURE_KLV',
+    0x6000: 'NOTIFY_MEMORY_CAT_ERROR',
+    0x6002: 'REPORT_PAGE_FAULT_REQ_DESC',
+    0x6003: 'PAGE_FAULT_RES_DESC',
+    0x6004: 'ACCESS_COUNTER_NOTIFY',
+    0x7000: 'TLB_INVALIDATION',
+    0x7001: 'TLB_INVALIDATION_DONE',
+    0x7002: 'TLB_INVALIDATION_ALL',
+    0x7003: 'PAGE_RECLAMATION',
+    0x7004: 'PAGE_RECLAMATION_DONE',
+    0x8002: 'STATE_CAPTURE_NOTIFICATION',
+    0x8003: 'NOTIFY_FLUSH_LOG_BUFFER_TO_FILE',
+    0x8004: 'NOTIFY_CRASH_DUMP_POSTED',
+    0x8005: 'NOTIFY_EXCEPTION',
+    0xF001: 'TEST_G2G_SEND',
+    0xF002: 'TEST_G2G_RECV',
+  };
+
+  const EXEC_QUEUE_EVENTS = [
+    'create', 'create_multi_queue', 'supress_resume', 'submit',
+    'scheduling_enable', 'scheduling_disable', 'scheduling_done',
+    'register', 'deregister', 'deregister_done', 'close', 'kill',
+    'cleanup_entity', 'destroy', 'reset', 'memory_cat_error', 'stop',
+    'resubmit', 'lr_cleanup', 'cgp_context_error',
+  ];
+  const BO_EVENTS = ['cpu_fault', 'validate', 'create'];
+  const VMA_EVENTS = [
+    'flush', 'pagefault', 'acc', 'bind', 'pf_bind', 'unbind',
+    'userptr_rebind_worker', 'userptr_rebind_exec', 'rebind_worker',
+    'rebind_exec', 'userptr_invalidate', 'invalidate', 'evict',
+    'userptr_invalidate_complete',
+  ];
+  const VM_EVENTS = [
+    'kill', 'create', 'free', 'cpu_bind', 'restart',
+    'rebind_worker_enter', 'rebind_worker_retry', 'rebind_worker_exit',
+    'ops_fail',
+  ];
+  const PM_EVENTS = [
+    'pm_runtime_get', 'pm_runtime_put', 'pm_resume', 'pm_suspend',
+    'pm_runtime_resume', 'pm_runtime_suspend', 'pm_runtime_get_ioctl',
+  ];
+
+  // Parses "key=value" pairs; decimal values become numbers.
+  function parseKeyValues(details) {
+    const args = {};
+    const re = /([A-Za-z_]\w*)=(\([^)]*\)|[^,\s]+)/g;
+    let m;
+    while ((m = re.exec(details)) !== null) {
+      const v = m[2];
+      args[m[1]] = /^-?\d+$/.test(v) ? parseInt(v, 10) : v;
+    }
+    return args;
+  }
+
+  function engineName(cls, logicalMask) {
+    const name = ENGINE_CLASS[cls] !== undefined ? ENGINE_CLASS[cls] :
+        'class' + cls;
+    const mask = parseInt(logicalMask, 16);
+    if (mask > 0 && (mask & (mask - 1)) === 0) {
+      return name + Math.log2(mask);
+    }
+    return name + '[' + logicalMask + ']';
+  }
+
+  /**
+   * Parses linux xe trace events.
+   * @constructor
+   */
+  function XeParser(importer) {
+    Parser.call(this, importer);
+    this.model_ = importer.model_;
+
+    // dev:guc_id -> {engine, gt, width}
+    this.queues_ = {};
+    // dev:fence -> job state (from xe_sched_job_exec to xe_sched_job_free)
+    this.jobs_ = {};
+    // pid -> ts of last xe_sched_job_create (fence not yet armed)
+    this.pendingJobCreate_ = {};
+    // dev -> {queued, running}
+    this.jobCounts_ = {};
+    // dev:fence -> tlb invalidation state
+    this.tlbInvals_ = {};
+
+    const reg = (name, handler) =>
+      importer.registerEventHandler(name, handler.bind(this));
+
+    for (const e of EXEC_QUEUE_EVENTS) {
+      reg('xe_exec_queue_' + e, XeParser.prototype.execQueueEvent);
+    }
+    reg('xe_exec_queue_reach_max_job_count',
+        XeParser.prototype.execQueueMaxJobEvent);
+
+    reg('xe_sched_job_create', XeParser.prototype.schedJobCreateEvent);
+    reg('xe_sched_job_exec', XeParser.prototype.schedJobExecEvent);
+    reg('xe_sched_job_run', XeParser.prototype.schedJobRunEvent);
+    reg('xe_sched_job_free', XeParser.prototype.schedJobFreeEvent);
+    for (const e of ['timedout', 'set_error', 'ban']) {
+      reg('xe_sched_job_' + e, XeParser.prototype.schedJobErrorEvent);
+    }
+    reg('xe_sched_msg_add', XeParser.prototype.schedMsgEvent);
+    reg('xe_sched_msg_recv', XeParser.prototype.schedMsgEvent);
+
+    reg('xe_hw_fence_create', XeParser.prototype.hwFenceEvent);
+    reg('xe_hw_fence_signal', XeParser.prototype.hwFenceEvent);
+    reg('xe_hw_fence_try_signal', XeParser.prototype.hwFenceEvent);
+
+    for (const e of ['send', 'recv', 'signal', 'timeout']) {
+      reg('xe_tlb_inval_fence_' + e, XeParser.prototype.tlbInvalEvent);
+    }
+
+    for (const e of BO_EVENTS) {
+      reg('xe_bo_' + e, XeParser.prototype.boEvent);
+    }
+    reg('xe_bo_move', XeParser.prototype.boMoveEvent);
+    for (const e of VMA_EVENTS) {
+      reg('xe_vma_' + e, XeParser.prototype.vmaEvent);
+    }
+    for (const e of VM_EVENTS) {
+      reg('xe_vm_' + e, XeParser.prototype.vmEvent);
+    }
+
+    reg('xe_guc_ct_h2g_flow_control', XeParser.prototype.gucCtFlowEvent);
+    reg('xe_guc_ct_g2h_flow_control', XeParser.prototype.gucCtFlowEvent);
+    reg('xe_guc_ctb_h2g', XeParser.prototype.gucCtbEvent);
+    reg('xe_guc_ctb_g2h', XeParser.prototype.gucCtbEvent);
+    reg('xe_guc_engine_activity', XeParser.prototype.gucEngineActivityEvent);
+
+    reg('xe_reg_rw', XeParser.prototype.regRWEvent);
+    for (const e of PM_EVENTS) {
+      reg('xe_' + e, XeParser.prototype.pmEvent);
+    }
+    reg('xe_lrc_update_timestamp', XeParser.prototype.lrcTimestampEvent);
+    reg('xe_eu_stall_data_read', XeParser.prototype.euStallEvent);
+  }
+
+  XeParser.prototype = {
+    __proto__: Parser.prototype,
+
+    xeInstantSlice(threadName, ts, title, args) {
+      const kthread = this.importer.getOrCreatePseudoThread(threadName);
+      const slice = new tr.model.ThreadSlice('xe', title,
+          ColorScheme.getColorIdForGeneralPurposeString(title),
+          ts, args, 0);
+      kthread.thread.sliceGroup.pushSlice(slice);
+    },
+
+    // Pushes an async slice made of consecutive [name, start, end] stages.
+    xeAsyncSlice(threadName, title, stages, args) {
+      stages = stages.filter(s => s[1] !== undefined && s[2] !== undefined &&
+          s[2] >= s[1]);
+      if (stages.length === 0) return;
+      const thread = this.importer.getOrCreatePseudoThread(threadName).thread;
+      const start = stages[0][1];
+      const end = stages[stages.length - 1][2];
+      const ctor = tr.model.AsyncSlice.subTypes.getConstructor('xe', title);
+      const slice = new ctor('xe', title,
+          ColorScheme.getColorIdForGeneralPurposeString(title),
+          start, args, end - start, true);
+      slice.startThread = thread;
+      slice.endThread = thread;
+      for (const [name, s, e] of stages) {
+        const sub = new tr.model.AsyncSlice('xe', name,
+            ColorScheme.getColorIdForGeneralPurposeString('xe_' + name),
+            s, args, e - s);
+        sub.startThread = thread;
+        sub.endThread = thread;
+        slice.subSlices.push(sub);
+      }
+      thread.asyncSliceGroup.push(slice);
+    },
+
+    updateJobCounter(dev, ts, dQueued, dRunning) {
+      let c = this.jobCounts_[dev];
+      if (!c) c = this.jobCounts_[dev] = {queued: 0, running: 0};
+      c.queued = Math.max(0, c.queued + dQueued);
+      c.running = Math.max(0, c.running + dRunning);
+      const ctr = this.model_.kernel.getOrCreateCounter(null,
+          'xe ' + dev + ' jobs');
+      if (ctr.numSeries === 0) {
+        for (const name of ['queued', 'running']) {
+          ctr.addSeries(new tr.model.CounterSeries(name,
+              ColorScheme.getColorIdForGeneralPurposeString(
+                  ctr.name + '.' + name)));
+        }
+      }
+      ctr.series[0].addCounterSample(ts, c.queued);
+      ctr.series[1].addCounterSample(ts, c.running);
+    },
+
+    queueTitle(dev, gt, gucId) {
+      const q = this.queues_[dev + ':' + gucId];
+      const engine = q ? q.engine : 'guc' + gucId;
+      return 'gt' + gt + ' ' + engine + (q ? ' guc' + gucId : '');
+    },
+
+    /**
+     * Parses xe driver events and sets up state in the importer.
+     */
+    execQueueEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /dev=([^,\s]+), (\d+):(0x[0-9a-fA-F]+),/.exec(
+          eventBase.details);
+      if (!m) return false;
+      const args = parseKeyValues(eventBase.details);
+      args.class = parseInt(m[2]);
+      args.logical_mask = m[3];
+      args.engine = engineName(args.class, args.logical_mask);
+      this.queues_[args.dev + ':' + args.guc_id] = {
+        engine: args.engine, gt: args.gt, width: args.width
+      };
+      const name = eventName.replace(/^xe_exec_queue_/, '');
+      this.xeInstantSlice('xe_exec_queue', ts, name, args);
+      return true;
+    },
+
+    execQueueMaxJobEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /dev=([^,\s]+), .*\((\d+)\).*engine_class=(0x[0-9a-fA-F]+), logical_mask=(0x[0-9a-fA-F]+), guc_id=(\d+)/ // @suppress longLineCheck
+          .exec(eventBase.details);
+      if (!m) return false;
+      const cls = parseInt(m[3], 16);
+      this.xeInstantSlice('xe_exec_queue', ts, 'reach_max_job_count', {
+        dev: m[1], max_cnt: parseInt(m[2]), class: cls,
+        logical_mask: m[4], engine: engineName(cls, m[4]),
+        guc_id: parseInt(m[5])
+      });
+      return true;
+    },
+
+    schedJobCreateEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.dev === undefined) return false;
+      this.pendingJobCreate_[pid] = ts;
+      return true;
+    },
+
+    schedJobExecEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.fence === undefined) return false;
+      const createTs = this.pendingJobCreate_[pid];
+      delete this.pendingJobCreate_[pid];
+      this.jobs_[args.dev + ':' + args.fence] = {
+        args, createTs, execTs: ts, errors: []
+      };
+      this.updateJobCounter(args.dev, ts, 1, 0);
+      return true;
+    },
+
+    schedJobRunEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.fence === undefined) return false;
+      const key = args.dev + ':' + args.fence;
+      let job = this.jobs_[key];
+      if (!job) {
+        job = this.jobs_[key] = {args, errors: []};
+        this.updateJobCounter(args.dev, ts, 0, 1);
+      } else if (job.runTs === undefined) {
+        this.updateJobCounter(args.dev, ts, -1, 1);
+      }
+      job.runTs = ts;
+      return true;
+    },
+
+    hwFenceEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.fence === undefined) return false;
+      // try_signal fires for every pending fence on each user interrupt.
+      if (eventName === 'xe_hw_fence_try_signal') return true;
+      const name = eventName.replace(/^xe_hw_fence_/, '');
+      if (eventName === 'xe_hw_fence_signal') {
+        const job = this.jobs_[args.dev + ':' + args.fence];
+        if (job && job.runTs !== undefined && job.signalTs === undefined) {
+          job.signalTs = ts;
+          this.updateJobCounter(args.dev, ts, 0, -1);
+        }
+      }
+      this.xeInstantSlice('xe_hw_fence', ts, name, args);
+      return true;
+    },
+
+    schedJobErrorEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.dev === undefined) return false;
+      const name = eventName.replace(/^xe_sched_job_/, '');
+      const job = this.jobs_[args.dev + ':' + args.fence];
+      if (job) job.errors.push(name + '@' + ts.toFixed(3) + 'ms');
+      this.xeInstantSlice('xe_sched_job', ts, name, args);
+      return true;
+    },
+
+    schedJobFreeEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.fence === undefined) return false;
+      const key = args.dev + ':' + args.fence;
+      const job = this.jobs_[key];
+      if (!job) return true;
+      delete this.jobs_[key];
+
+      if (job.runTs === undefined) {
+        this.updateJobCounter(args.dev, ts, -1, 0);
+      } else if (job.signalTs === undefined) {
+        this.updateJobCounter(args.dev, ts, 0, -1);
+      }
+
+      const sliceArgs = Object.assign({}, job.args, {
+        error: args.error,
+        guc_state: args.guc_state,
+      });
+      if (job.errors.length) sliceArgs.events = job.errors.join(', ');
+      const execEnd = job.signalTs !== undefined ? job.signalTs : ts;
+      const stages = [
+        ['prepare', job.createTs, job.execTs],
+        ['queued', job.execTs, job.runTs],
+        ['execute', job.runTs, execEnd],
+      ];
+      if (job.signalTs !== undefined) {
+        stages.push(['retire', job.signalTs, ts]);
+      } else if (job.runTs === undefined) {
+        stages.push(['cancelled', job.execTs, ts]);
+      }
+      if (job.runTs !== undefined) {
+        sliceArgs.queued_ms = job.execTs !== undefined ?
+            job.runTs - job.execTs : undefined;
+        sliceArgs.execute_ms = execEnd - job.runTs;
+      }
+      this.xeAsyncSlice('xe_sched_job',
+          this.queueTitle(job.args.dev, job.args.gt, job.args.guc_id),
+          stages, sliceArgs);
+      return true;
+    },
+
+    schedMsgEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.guc_id === undefined) return false;
+      const name = eventName.replace(/^xe_sched_msg_/, 'msg_');
+      args.queue = this.queueTitle(args.dev, args.gt, args.guc_id);
+      this.xeInstantSlice('xe_sched_msg', ts, name + ':' + args.opcode, args);
+      return true;
+    },
+
+    tlbInvalEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.fence === undefined) return false;
+      const name = eventName.replace(/^xe_tlb_inval_fence_/, '');
+      const key = args.dev + ':' + args.fence;
+      let inval = this.tlbInvals_[key];
+      switch (name) {
+        case 'send':
+          this.tlbInvals_[key] = {args, sendTs: ts};
+          break;
+        case 'recv':
+          if (inval) inval.recvTs = ts;
+          break;
+        case 'timeout':
+          if (inval) inval.timeout = true;
+          this.xeInstantSlice('xe_tlb_inval', ts, 'timeout', args);
+          break;
+        case 'signal': {
+          if (!inval) {
+            inval = {args};
+            this.xeInstantSlice('xe_tlb_inval', ts, 'signal', args);
+            break;
+          }
+          delete this.tlbInvals_[key];
+          const sliceArgs = Object.assign({}, inval.args);
+          if (inval.timeout) sliceArgs.timeout = true;
+          this.xeAsyncSlice('xe_tlb_inval', 'tlb_inval', inval.recvTs ?
+              [['guc', inval.sendTs, inval.recvTs],
+               ['signal', inval.recvTs, ts]] :
+              [['guc', inval.sendTs, ts]], sliceArgs);
+          break;
+        }
+      }
+      return true;
+    },
+
+    boEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.size === undefined) return false;
+      this.xeInstantSlice('xe_bo', ts, eventName.replace(/^xe_/, ''), args);
+      return true;
+    },
+
+    boMoveEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /move_lacks_source:(\w+), migrate object (\S+) \[size (\d+)\] from (\S+) to (\S+) device_id:(\S+)/ // @suppress longLineCheck
+          .exec(eventBase.details);
+      if (!m) return false;
+      this.xeInstantSlice('xe_bo', ts, 'bo_move:' + m[4] + '->' + m[5], {
+        dev: m[6], bo: m[2], size: parseInt(m[3]), from: m[4], to: m[5],
+        move_lacks_source: m[1]
+      });
+      return true;
+    },
+
+    vmaEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.vma === undefined) return false;
+      this.xeInstantSlice('xe_vma', ts, eventName.replace(/^xe_/, ''), args);
+      return true;
+    },
+
+    vmEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.vm === undefined) return false;
+      this.xeInstantSlice('xe_vm', ts, eventName.replace(/^xe_/, ''), args);
+      return true;
+    },
+
+    gucCtFlowEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const args = parseKeyValues(eventBase.details);
+      if (args.space === undefined) return false;
+      const dir = eventName === 'xe_guc_ct_h2g_flow_control' ? 'h2g' : 'g2h';
+      this.xeInstantSlice('xe_guc_ct', ts, dir + '_flow_control', args);
+      return true;
+    },
+
+    gucCtbEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /(H2G|G2H) CTB: dev=([^,\s]+), gt(\d+): action=0x([0-9a-fA-F]+), len=(\d+), tail=(\d+), head=(\d+)/ // @suppress longLineCheck
+          .exec(eventBase.details);
+      if (!m) return false;
+      const action = parseInt(m[4], 16);
+      const actionName = GUC_ACTIONS[action] || ('0x' + m[4]);
+      this.xeInstantSlice('xe_guc_ctb', ts, m[1] + ' ' + actionName, {
+        dev: m[2], gt: parseInt(m[3]), action: '0x' + m[4],
+        action_name: actionName, len: parseInt(m[5]),
+        tail: parseInt(m[6]), head: parseInt(m[7])
+      });
+      return true;
+    },
+
+    gucEngineActivityEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /dev=(\S+) engine (\S+):(\d+) /.exec(eventBase.details);
+      if (!m) return false;
+      const args = parseKeyValues(eventBase.details);
+      args.engine = m[2] + ':' + m[3];
+      this.xeInstantSlice('xe_guc_engine_activity', ts, args.engine, args);
+      return true;
+    },
+
+    regRWEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /dev=([^,\s]+), (\w+) reg=(0x[0-9a-fA-F]+), len=(\d+), val=\((0x[0-9a-fA-F]+), (0x[0-9a-fA-F]+)\)/ // @suppress longLineCheck
+          .exec(eventBase.details);
+      if (!m) return false;
+      this.xeInstantSlice('xe_reg', ts, m[2] + ':' + m[3], {
+        dev: m[1], rw: m[2], reg: m[3], len: parseInt(m[4]),
+        val_lo: m[5], val_hi: m[6]
+      });
+      return true;
+    },
+
+    pmEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /dev=(\S+) caller_function=(\S+)/.exec(eventBase.details);
+      if (!m) return false;
+      this.xeInstantSlice('xe_pm', ts, eventName.replace(/^xe_/, ''), {
+        dev: m[1], caller: m[2]
+      });
+      return true;
+    },
+
+    lrcTimestampEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /lrc=:?(\S+) lrc->name=(\S+) old=(\d+) new=(\d+) device_id:(\S+)/ // @suppress longLineCheck
+          .exec(eventBase.details);
+      if (!m) return false;
+      const oldTs = parseInt(m[3]);
+      const newTs = parseInt(m[4]);
+      this.xeInstantSlice('xe_lrc', ts, m[2], {
+        dev: m[5], lrc: m[1], name: m[2], old: oldTs, new: newTs,
+        delta: newTs - oldTs
+      });
+      return true;
+    },
+
+    euStallEvent(eventName, cpuNumber, pid, ts, eventBase) {
+      const m = /slice: (\d+) subslice: (\d+) read ptr: (0x[0-9a-fA-F]+) write ptr: (0x[0-9a-fA-F]+) read size: (\d+) total read size: (\d+)/ // @suppress longLineCheck
+          .exec(eventBase.details);
+      if (!m) return false;
+      this.xeInstantSlice('xe_eu_stall', ts,
+          'eu_stall:' + m[1] + '.' + m[2], {
+            slice: parseInt(m[1]), subslice: parseInt(m[2]),
+            read_ptr: m[3], write_ptr: m[4],
+            read_size: parseInt(m[5]), total_size: parseInt(m[6])
+          });
+      return true;
+    },
+  };
+
+  Parser.register(XeParser);
+
+  return {
+    XeParser,
+  };
+});
+</script>

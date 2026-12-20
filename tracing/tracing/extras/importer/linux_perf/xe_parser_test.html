@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<!--
+Copyright (c) 2026 The Chromium Authors. All rights reserved.
+Use of this source code is governed by a BSD-style license that can be
+found in the LICENSE file.
+-->
+
+<link rel="import" href="/tracing/core/test_utils.html">
+<link rel="import" href="/tracing/extras/importer/linux_perf/ftrace_importer.html">
+
+<script>
+'use strict';
+
+tr.b.unittest.testSuite(function() {
+  const DEV = '0000:00:02.0';
+  const FENCE = '00000000c0ffee01';
+
+  function jobLine(task, ts, event, extra) {
+    return '  ' + task + ' [002] ..... ' + ts + ': ' + event + ': dev=' +
+        DEV + ', fence=' + extra.fence + ', seqno=' + extra.seqno +
+        ', lrc_seqno=' + extra.seqno + ', gt=0, guc_id=5, ' +
+        'batch_addr=0x000000100000, guc_state=0x0, flags=0x0, error=0';
+  }
+
+  function threadsByName(m) {
+    const threads = {};
+    for (const t of m.getAllThreads()) threads[t.name] = t;
+    return threads;
+  }
+
+  test('xeImport', function() {
+    const armed = {fence: FENCE, seqno: 42};
+    const lines = [
+      '  gst-launch-1.0-1234 [002] ..... 100.000000: xe_exec_queue_create: ' +
+          'dev=' + DEV + ', 0:0x1, gt=0, width=1, guc_id=5, ' +
+          'guc_state=0x0, flags=0x0',
+      '  gst-launch-1.0-1234 [002] ..... 100.000010: ' +
+          'xe_exec_queue_create_multi_queue: dev=' + DEV + ', 5:0x3, ' +
+          'gt=0, width=2 guc_id=6, guc_state=0x0, flags=0x0, primary=6',
+      jobLine('gst-launch-1.0-1234', '100.001000', 'xe_sched_job_create',
+          {fence: '0000000000000000', seqno: 0}),
+      jobLine('gst-launch-1.0-1234', '100.001100', 'xe_sched_job_exec',
+          armed),
+      jobLine('kworker/u32:1-99', '100.001300', 'xe_sched_job_run', armed),
+      '  kworker/u32:1-99 [002] ..... 100.001310: xe_guc_ctb_h2g: ' +
+          'H2G CTB: dev=' + DEV + ', gt0: action=0x1000, len=3, ' +
+          'tail=12, head=0',
+      '  <idle>-0 [002] d.h1. 100.003300: xe_hw_fence_try_signal: ' +
+          'dev=' + DEV + ', ctx=0x0000000000000010, fence=' + FENCE +
+          ', seqno=42',
+      '  <idle>-0 [002] d.h1. 100.003300: xe_hw_fence_signal: ' +
+          'dev=' + DEV + ', ctx=0x0000000000000010, fence=' + FENCE +
+          ', seqno=42',
+      jobLine('kworker/u32:1-99', '100.003500', 'xe_sched_job_free', armed),
+      '  gst-launch-1.0-1234 [002] ..... 100.004000: ' +
+          'xe_tlb_inval_fence_send: dev=' + DEV + ', ' +
+          'fence=00000000deadbeef, seqno=7',
+      '  <idle>-0 [002] d.h1. 100.004200: xe_tlb_inval_fence_recv: ' +
+          'dev=' + DEV + ', fence=00000000deadbeef, seqno=7',
+      '  <idle>-0 [002] d.h1. 100.004250: xe_tlb_inval_fence_signal: ' +
+          'dev=' + DEV + ', fence=00000000deadbeef, seqno=7',
+      '  gst-launch-1.0-1234 [002] ..... 100.005000: xe_bo_create: ' +
+          'dev=' + DEV + ', size=4096, flags=0x01, vm=00000000aaaa0000',
+      '  kworker/u32:1-99 [002] ..... 100.005100: xe_bo_move: ' +
+          'move_lacks_source:no, migrate object 00000000bbbb0000 ' +
+          '[size 4096] from system to vram0 device_id:' + DEV,
+      '  gst-launch-1.0-1234 [002] ..... 100.005200: xe_vma_bind: ' +
+          'dev=' + DEV + ', vma=00000000cccc0000, vm=00000000aaaa0000, ' +
+          'asid=0x00001, start=0x000000100000, end=0x000000100fff, ' +
+          'userptr=0x000000000000',
+      '  gst-launch-1.0-1234 [002] ..... 100.005300: xe_vm_create: ' +
+          'dev=' + DEV + ', vm=00000000aaaa0000, asid=0x00001, ' +
+          'vm flags=0x00000',
+      '  gst-launch-1.0-1234 [002] ..... 100.005400: xe_reg_rw: ' +
+          'dev=' + DEV + ', read reg=0x138124, len=4, ' +
+          'val=(0x12345678, 0x0)',
+      '  gst-launch-1.0-1234 [002] ..... 100.005500: xe_pm_runtime_get: ' +
+          'dev=' + DEV + ' caller_function=xe_exec_ioctl+0x1a/0x7c0 [xe]',
+      '  kworker/u32:1-99 [002] ..... 100.005600: ' +
+          'xe_lrc_update_timestamp: lrc=:00000000dddd0000 ' +
+          'lrc->name=rcs0 old=1000 new=1500 device_id:' + DEV,
+      '  kworker/u32:1-99 [002] ..... 100.005700: xe_eu_stall_data_read: ' +
+          'slice: 0 subslice: 3 read ptr: 0x40 write ptr: 0x80 ' +
+          'read size: 64 total read size: 128',
+    ];
+    const m = tr.c.TestUtils.newModelWithEvents([lines.join('\n')], {
+      shiftWorldToZero: false
+    });
+    assert.isFalse(m.hasImportWarnings);
+
+    const threads = threadsByName(m);
+    for (const name of ['xe_exec_queue', 'xe_sched_job', 'xe_hw_fence',
+      'xe_guc_ctb', 'xe_tlb_inval', 'xe_bo', 'xe_vma', 'xe_vm', 'xe_reg',
+      'xe_pm', 'xe_lrc', 'xe_eu_stall']) {
+      assert.isDefined(threads[name], name);
+    }
+
+    const queues = threads.xe_exec_queue.sliceGroup.slices;
+    assert.strictEqual(queues.length, 2);
+    assert.strictEqual(queues[0].args.engine, 'rcs0');
+    assert.strictEqual(queues[1].args.engine, 'ccs[0x3]');
+    assert.strictEqual(queues[1].args.primary, 6);
+
+    const jobs = threads.xe_sched_job.asyncSliceGroup.slices;
+    assert.strictEqual(jobs.length, 1);
+    const job = jobs[0];
+    assert.strictEqual(job.title, 'gt0 rcs0 guc5');
+    assert.closeTo(job.start, 100001.0, 1e-6);
+    assert.closeTo(job.duration, 2.5, 1e-6);
+    assert.deepEqual(job.subSlices.map(s => s.title),
+        ['prepare', 'queued', 'execute', 'retire']);
+    assert.closeTo(job.subSlices[2].start, 100001.3, 1e-6);
+    assert.closeTo(job.subSlices[2].duration, 2.0, 1e-6);
+    assert.closeTo(job.args.execute_ms, 2.0, 1e-6);
+
+    // try_signal is dropped; only the signal instant remains.
+    assert.deepEqual(threads.xe_hw_fence.sliceGroup.slices.map(s => s.title),
+        ['signal']);
+    assert.strictEqual(threads.xe_guc_ctb.sliceGroup.slices[0].title,
+        'H2G SCHED_CONTEXT');
+
+    const tlb = threads.xe_tlb_inval.asyncSliceGroup.slices;
+    assert.strictEqual(tlb.length, 1);
+    assert.closeTo(tlb[0].duration, 0.25, 1e-6);
+    assert.deepEqual(tlb[0].subSlices.map(s => s.title), ['guc', 'signal']);
+
+    assert.strictEqual(threads.xe_bo.sliceGroup.slices[1].title,
+        'bo_move:system->vram0');
+    assert.strictEqual(threads.xe_reg.sliceGroup.slices[0].args.val_lo,
+        '0x12345678');
+    assert.strictEqual(threads.xe_pm.sliceGroup.slices[0].args.caller,
+        'xe_exec_ioctl+0x1a/0x7c0');
+    assert.strictEqual(threads.xe_lrc.sliceGroup.slices[0].args.delta, 500);
+
+    const ctr = m.kernel.counters['null.xe ' + DEV + ' jobs'] ||
+        Object.values(m.kernel.counters).find(c => c.name === 'xe ' + DEV +
+            ' jobs');
+    assert.isDefined(ctr);
+    assert.deepEqual(ctr.series[0].samples.map(s => s.value), [1, 0, 0]);
+    assert.deepEqual(ctr.series[1].samples.map(s => s.value), [0, 1, 0]);
+  });
+});
+</script>
